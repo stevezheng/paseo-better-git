@@ -1,0 +1,6 @@
+{
+  "id": "better-git",
+  "requirements": {
+    "paseo": ">=0.18.1"
+  }
+}
