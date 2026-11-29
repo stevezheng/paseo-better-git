@@ -4,7 +4,7 @@ import { z } from "zod";
 export const oidSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 export const scopeSchema = z.enum(["branch", "local", "all"]);
 const revisionSchema = z.string().regex(/^refs\/(?:heads|remotes)\/[^\x00-\x20]+$/);
-const workspaceId = z.string().min(1);
+export const workspaceIdSchema = z.string().min(1);
 
 const refSchema = z.object({
   name: z.string(),
@@ -42,7 +42,7 @@ const snapshotSchema = z.object({
 
 export const workspaceGraph = defineRpc({
   name: "git.graph",
-  input: historyInputSchema.extend({ workspaceId }),
+  input: historyInputSchema.extend({ workspaceId: workspaceIdSchema }),
   output: z.object({
     snapshot: snapshotSchema.nullable(),
     commits: z.array(commitSchema),

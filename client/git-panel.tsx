@@ -1,10 +1,12 @@
 import { type PluginWorkspacePanelProps, useRpc, useTabState, useWorkspace } from "@getpaseo/plugin/client";
-import { FlatList, Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
+import { FlatList, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Text, View } from "react-native";
 import { z } from "zod";
 import { type GitRef, type HistoryCursor, type Scope, oidSchema, scopeSchema, workspaceGraph } from "../shared/git.ts";
+import { ChangeDetails } from "./change-details.tsx";
+import { GitButton } from "./controls.tsx";
 import { CommitRow, getGraphWidth } from "./graph-row.tsx";
 import { layoutGraph } from "./lanes.ts";
 
@@ -12,8 +14,9 @@ const tabSchema = z.object({
   scope: scopeSchema,
   preview: z.string().nullable(),
   selected: oidSchema.nullable(),
+  base: oidSchema.nullable().default(null),
 });
-const initialTab = { scope: "local", preview: null, selected: null } as const;
+const initialTab = { scope: "local", preview: null, selected: null, base: null } as const;
 const scopes: Record<Scope, string> = { branch: "当前分支", local: "本地分支", all: "全部引用" };
 
 export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanelProps) {
@@ -21,10 +24,11 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
   const kind = useWorkspace(workspaceId, ({ projectKind }) => projectKind);
   const [state, setState] = useTabState(tab, tabSchema, initialTab);
   const [showBranches, setShowBranches] = useState(false);
+  const [comparison, setComparison] = useState<{ base: string; target: string } | null>(null);
   const [width, setWidth] = useState(0);
   const visible = useRef<boolean | null>(null);
   const read = useRpc(workspaceGraph);
-  const { scope, preview, selected } = state;
+  const { scope, preview, selected, base } = state;
   const graph = useInfiniteQuery({
     queryKey: ["better-git", host.id, workspaceId, scope, preview],
     enabled: kind === "git",
@@ -61,7 +65,20 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
         <CommitRow row={item} graphWidth={graphWidth} colors={colors} refs={refsByOid.get(item.commit.oid) ?? []}
           head={item.commit.oid === snapshot?.head} selected={item.commit.oid === selected}
           onPress={() => setState({ ...state, selected: selected === item.commit.oid ? null : item.commit.oid })}
-        />
+        >
+          {item.commit.oid === selected && (
+            <View style={{ paddingRight: 10, paddingBottom: 12, gap: 8 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                <GitButton colors={colors} label="设为基准" selected={base === selected}
+                  onPress={() => setState({ ...state, base: selected })} />
+                {base && base !== selected && <GitButton colors={colors} label="与基准对比"
+                  onPress={() => setComparison({ base, target: selected })} />}
+              </View>
+              <ChangeDetails key={selected} workspaceId={workspaceId} colors={colors}
+                revisions={{ base: null, target: selected }} />
+            </View>
+          )}
+        </CommitRow>
       )}
       onEndReached={() => {
         if (graph.hasNextPage && !graph.isFetching && !graph.isFetchNextPageError) {
@@ -117,6 +134,12 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
               : "工作区干净"} · 已加载 {rows.length} 条提交
           </Text>
         )}
+        {base && (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Text style={labelStyle}>基准 {base.slice(0, 8)}</Text>
+            <GitButton colors={colors} label="清除基准" onPress={() => setState({ ...state, base: null })} />
+          </View>
+        )}
         {graph.error && <Text accessibilityRole="alert" style={{ ...labelStyle, color: colors.statusDanger }}>{graph.error.message}</Text>}
       </View>
       {kind === "git" ? (
@@ -135,26 +158,21 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
           ))}
         </Modal.Content>
       </Modal>
+      <Modal open={comparison !== null} title="对比提交" onOpenChange={(open) => !open && setComparison(null)}>
+        <Modal.Content>
+          {comparison && (
+            <View style={{ gap: 12 }}>
+              <Text selectable style={{ color: colors.foreground }}>
+                基准 {comparison.base.slice(0, 12)} → 目标 {comparison.target.slice(0, 12)}
+              </Text>
+              <GitButton colors={colors} label="交换方向" icon="ArrowLeftRight"
+                onPress={() => setComparison({ base: comparison.target, target: comparison.base })} />
+              <ChangeDetails key={`${comparison.base}/${comparison.target}`} workspaceId={workspaceId}
+                revisions={comparison} colors={colors} />
+            </View>
+          )}
+        </Modal.Content>
+      </Modal>
     </View>
-  );
-}
-
-export function GitButton({ colors, label, icon, selected, disabled, onPress }: {
-  colors: PluginWorkspacePanelProps["theme"]["colors"];
-  label: string;
-  icon?: string;
-  selected?: boolean;
-  disabled?: boolean;
-  onPress: () => void;
-}) {
-  const tint = selected ? colors.accentForeground : colors.foreground;
-  return (
-    <Pressable accessibilityRole="button" accessibilityState={{ selected, disabled }} disabled={disabled} onPress={onPress}
-      style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 8, paddingVertical: 6,
-        maxWidth: "100%", borderRadius: 5, opacity: disabled ? 0.45 : 1,
-        backgroundColor: selected ? colors.accent : colors.surface1 }}>
-      {icon && <Icon name={icon} size={14} color={tint} />}
-      <Text numberOfLines={1} style={{ color: tint, flexShrink: 1, fontSize: 12 }}>{label}</Text>
-    </Pressable>
   );
 }
