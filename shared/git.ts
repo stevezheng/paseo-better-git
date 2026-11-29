@@ -12,6 +12,7 @@ const refSchema = z.object({
   label: z.string(),
   oid: oidSchema,
   kind: z.enum(["branch", "remote", "tag"]),
+  checkedOutAt: z.string().nullable(),
 });
 
 const commitSchema = z.object({
@@ -40,6 +41,7 @@ const snapshotSchema = z.object({
   head: oidSchema.nullable(),
   changed: z.number().int().nonnegative(),
   untracked: z.number().int().nonnegative(),
+  mainCheckout: z.boolean(),
   refs: z.array(refSchema),
 });
 

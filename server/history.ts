@@ -1,37 +1,24 @@
 import type { Commit, GitRef, GitSnapshot, HistoryInput } from "../shared/git.ts";
-import { git } from "./git.ts";
+import { git, readStatus, readWorktrees } from "./git.ts";
 
 const pageSize = 500;
 
 async function readSnapshot(cwd: string): Promise<GitSnapshot> {
-  const [status, refs] = await Promise.all([
-    git(cwd, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]),
+  const [status, refs, { mainCheckout, occupied }] = await Promise.all([
+    readStatus(cwd),
     git(cwd, [
       "for-each-ref", "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)",
       "refs/heads", "refs/remotes", "refs/tags",
     ]),
+    readWorktrees(cwd),
   ]);
-  const snapshot: GitSnapshot = { branch: null, head: null, changed: 0, untracked: 0, refs: [] };
-  const records = status.split("\0");
-  for (let index = 0; index < records.length; index++) {
-    const record = records[index];
-    if (record.startsWith("# branch.oid ") && record !== "# branch.oid (initial)") {
-      snapshot.head = record.slice("# branch.oid ".length);
-    } else if (record.startsWith("# branch.head ") && record !== "# branch.head (detached)") {
-      snapshot.branch = record.slice("# branch.head ".length);
-    } else if (record.startsWith("? ")) {
-      snapshot.untracked++;
-    } else if (/^[12u] /.test(record)) {
-      snapshot.changed++;
-      if (record.startsWith("2 ")) index++;
-    }
-  }
+  const snapshot: GitSnapshot = { ...status, mainCheckout, refs: [] };
   for (const line of refs.trimEnd().split("\n").filter(Boolean)) {
     const [name, object, peeled, symbolic] = line.split("\0");
     if (symbolic) continue;
     const [, namespace, ...parts] = name.split("/");
     const kind = namespace === "heads" ? "branch" : namespace === "remotes" ? "remote" : "tag";
-    snapshot.refs.push({ name, label: parts.join("/"), oid: peeled || object, kind });
+    snapshot.refs.push({ name, label: parts.join("/"), oid: peeled || object, kind, checkedOutAt: occupied.get(name) ?? null });
   }
   return snapshot;
 }

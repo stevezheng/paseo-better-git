@@ -1,10 +1,12 @@
 import { type PluginWorkspacePanelProps, useRpc, useTabState, useWorkspace } from "@getpaseo/plugin/client";
 import { FlatList, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
 import { z } from "zod";
+import { branchAction, type BranchAction } from "../shared/branch-actions.ts";
 import { type GitRef, type HistoryCursor, type Scope, oidSchema, scopeSchema, workspaceGraph } from "../shared/git.ts";
+import { BranchPicker, CreateBranchDialog } from "./branch-dialogs.tsx";
 import { ChangeDetails } from "./change-details.tsx";
 import { GitButton } from "./controls.tsx";
 import { CommitRow, getGraphWidth } from "./graph-row.tsx";
@@ -22,9 +24,11 @@ const scopes: Record<Scope, string> = { branch: "当前分支", local: "本地�
 
 export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanelProps) {
   const { colors } = theme;
-  const kind = useWorkspace(workspaceId, ({ projectKind }) => projectKind);
+  const workspace = useWorkspace(workspaceId, ({ projectKind, kind }) => ({ projectKind, kind }));
+  const isGit = workspace?.projectKind === "git";
   const [state, setState] = useTabState(tab, tabSchema, initialTab);
   const [showBranches, setShowBranches] = useState(false);
+  const [branchDraft, setBranchDraft] = useState<{ oid: string; name: string } | null>(null);
   const [comparison, setComparison] = useState<{ base: string; target: string } | null>(null);
   const [mode, setMode] = useState<"keyword" | "path" | null>(null);
   const [searchText, setSearchText] = useState("");
@@ -32,16 +36,34 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
   const [width, setWidth] = useState(0);
   const visible = useRef<boolean | null>(null);
   const read = useRpc(workspaceGraph);
+  const run = useRpc(branchAction);
+  const queryClient = useQueryClient();
   const { scope, preview, selected, base } = state;
+  const graphKey = ["better-git", host.id, workspaceId];
   const graph = useInfiniteQuery({
-    queryKey: ["better-git", host.id, workspaceId, scope, preview, path ?? null],
-    enabled: kind === "git",
+    queryKey: [...graphKey, scope, preview, path ?? null],
+    enabled: isGit,
     initialPageParam: null as HistoryCursor | null,
     queryFn: ({ pageParam }) => read({ workspaceId, scope, preview, cursor: pageParam, ...(path && { path }) }),
     getNextPageParam: (page) => page.next,
     refetchOnMount: "always",
     retry: false,
   });
+  const mutation = useMutation({
+    mutationFn: (action: BranchAction) => run({ workspaceId, action }),
+    onSuccess: (_, action) => {
+      if (action.kind === "create") setBranchDraft(null);
+      if (action.kind === "switch") {
+        setShowBranches(false);
+        if (preview) setState({ ...state, preview: null });
+      }
+      return queryClient.invalidateQueries({ queryKey: graphKey });
+    },
+  });
+  const actionKind = mutation.variables?.kind;
+  const actionStatus = mutation.data?.warning ?? (mutation.isSuccess
+    ? actionKind === "fetch" ? "Fetch 完成" : actionKind === "switch" ? "已切换分支" : "已创建分支"
+    : mutation.isError ? `${actionKind === "fetch" ? "Fetch 失败 · " : ""}${mutation.error.message}` : null);
   const snapshot = graph.data?.pages[0]?.snapshot;
   const commits = useMemo(() => graph.data?.pages.flatMap((page) => page.commits) ?? [], [graph.data]);
   const refsByOid = useMemo(() => {
@@ -93,6 +115,10 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
                   onPress={() => setState({ ...state, base: selected })} />
                 {base && base !== selected && <GitButton colors={colors} label="与基准对比"
                   onPress={() => setComparison({ base, target: selected })} />}
+                <GitButton colors={colors} label="新建分支" disabled={mutation.isPending} onPress={() => {
+                  mutation.reset();
+                  setBranchDraft({ oid: selected, name: "" });
+                }} />
               </View>
               <ChangeDetails key={selected} workspaceId={workspaceId} colors={colors}
                 revisions={{ base: null, target: selected }} onFileHistory={openFileHistory} />
@@ -123,7 +149,7 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
       style={{ flex: 1, backgroundColor: colors.surface0 }}
       onLayout={({ nativeEvent: { layout } }) => {
         const shown = layout.width > 0 && layout.height > 0;
-        if (kind === "git" && shown && visible.current === false) refresh();
+        if (isGit && shown && visible.current === false) refresh();
         visible.current = shown;
         if (shown) setWidth(layout.width);
       }}
@@ -132,10 +158,12 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
           <GitButton colors={colors} label={branch} icon="GitBranch"
             disabled={!snapshot} onPress={() => setShowBranches(true)} />
-          <GitButton colors={colors} label="刷新" icon="RefreshCw" disabled={kind !== "git" || graph.isFetching}
+          <GitButton colors={colors} label="刷新" icon="RefreshCw" disabled={!isGit || graph.isFetching}
             onPress={refresh} />
+          <GitButton colors={colors} label={mutation.isPending && actionKind === "fetch" ? "Fetching…" : "Fetch"}
+            icon="Download" disabled={!snapshot || mutation.isPending} onPress={() => mutation.mutate({ kind: "fetch" })} />
           <GitButton colors={colors} label={mode ? "关闭搜索" : "搜索"} icon="Search"
-            disabled={kind !== "git"} onPress={() => setSearchMode(mode ? null : "keyword")} />
+            disabled={!isGit} onPress={() => setSearchMode(mode ? null : "keyword")} />
         </View>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
           {(Object.keys(scopes) as Scope[]).map((value) => (
@@ -189,23 +217,32 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
           </View>
         )}
         {graph.error && <Text accessibilityRole="alert" style={{ ...labelStyle, color: colors.statusDanger }}>{graph.error.message}</Text>}
+        {actionStatus && !showBranches && !branchDraft && (
+          <Text accessibilityRole={mutation.isError ? "alert" : undefined} style={{
+            ...labelStyle, color: mutation.isError ? colors.statusDanger : mutation.data?.warning ? colors.statusWarning : colors.statusSuccess,
+          }}>{actionStatus}</Text>
+        )}
       </View>
-      {kind === "git" ? (
+      {isGit ? (
         <ScrollView horizontal contentContainerStyle={{ width: Math.max(width, graphWidth + 160) }}>
           {list}
         </ScrollView>
       ) : <Text style={{ ...labelStyle, padding: 12 }}>此工作区没有可用的 Git 仓库。</Text>}
-      <Modal open={showBranches} title="预览分支" onOpenChange={setShowBranches}>
-        <Modal.Content>
-          {(snapshot?.refs ?? []).filter((ref) => ref.kind !== "tag").map((ref) => (
-            <GitButton key={ref.name} colors={colors} label={ref.label} selected={preview === ref.name}
-              onPress={() => {
-                setState({ ...state, preview: ref.name });
-                setShowBranches(false);
-              }} />
-          ))}
-        </Modal.Content>
-      </Modal>
+      <BranchPicker open={showBranches} close={() => setShowBranches(false)}
+        colors={colors} busy={mutation.isPending} snapshot={snapshot} isolated={workspace?.kind === "worktree"}
+        error={actionKind === "switch" && mutation.isError ? mutation.error.message : undefined} preview={preview}
+        onPreview={(ref) => {
+          setState({ ...state, preview: ref.name });
+          setShowBranches(false);
+        }}
+        onSwitch={(ref) => mutation.mutate({ kind: "switch", ref: ref.name })}
+      />
+      <CreateBranchDialog colors={colors} busy={mutation.isPending} draft={branchDraft}
+        error={actionKind === "create" && mutation.isError ? mutation.error.message : undefined}
+        onRename={(name) => setBranchDraft((current) => current && { ...current, name })}
+        onSubmit={(name, from) => mutation.mutate({ kind: "create", name, from })}
+        close={() => !mutation.isPending && setBranchDraft(null)}
+      />
       <Modal open={comparison !== null} title="对比提交" onOpenChange={(open) => !open && setComparison(null)}>
         <Modal.Content>
           {comparison && (

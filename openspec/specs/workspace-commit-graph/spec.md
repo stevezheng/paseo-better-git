@@ -1,8 +1,11 @@
 # workspace-commit-graph Specification
 
 ## Purpose
-TBD - created by archiving change add-workspace-commit-graph. Update Purpose after archive.
+
+在 Paseo 工作区及 Explorer 内查看 Git 状态、分支和可分页的提交关系。面板从工作区所属主机加载历史并在切回时刷新。
+
 ## Requirements
+
 ### Requirement: 工作区提交图
 
 插件 SHALL 在工作区新标签页和 Explorer 提供 Better Git 面板，并通过工作区所属主机读取当前分支、未提交改动和提交图。
