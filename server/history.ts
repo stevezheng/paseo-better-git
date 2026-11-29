@@ -46,21 +46,22 @@ function tipsFor(snapshot: GitSnapshot, { scope, preview }: HistoryInput) {
 }
 
 export async function readGraph(cwd: string, input: HistoryInput) {
-  const { cursor } = input;
+  const { cursor, path } = input;
   const snapshot = cursor ? null : await readSnapshot(cwd);
   const tips = cursor?.tips ?? tipsFor(snapshot!, input);
   const offset = cursor?.offset ?? 0;
   const commits: Commit[] = [];
   if (tips.length) {
     const output = await git(cwd, [
-      "log", "--topo-order", "--no-show-signature", "--no-notes", "--no-color",
-      "-z", "--format=%H%x00%P%x00%s%x00%an%x00%aI",
-      `--max-count=${pageSize + 1}`, `--skip=${offset}`, "--stdin", "--",
+      "--literal-pathspecs", "log", "--topo-order", "--no-show-signature", "--no-notes", "--no-color",
+      "-z", "--format=%H%x00%P%x00%s%x00%b%x00%an%x00%aI",
+      `--max-count=${pageSize + 1}`, `--skip=${offset}`, "--stdin",
+      ...(path ? ["--full-history", "--", path] : ["--"]),
     ], { stdin: `${tips.join("\n")}\n` });
     const fields = output.split("\0");
-    for (let index = 0; index + 4 < fields.length; index += 5) {
-      const [oid, parents, subject, author, date] = fields.slice(index, index + 5);
-      commits.push({ oid, parents: parents ? parents.split(" ") : [], subject, author, date });
+    for (let index = 0; index + 5 < fields.length; index += 6) {
+      const [oid, parents, subject, body, author, date] = fields.slice(index, index + 6);
+      commits.push({ oid, parents: parents ? parents.split(" ") : [], subject, body, author, date });
     }
   }
   return {

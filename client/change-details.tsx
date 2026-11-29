@@ -17,9 +17,12 @@ const statusLabels: Record<string, string> = {
   A: "新增", M: "修改", D: "删除", R: "重命名", C: "复制", T: "类型变更",
 };
 
-export function ChangeDetails({ workspaceId, revisions, colors }: ChangeProps) {
+export function ChangeDetails({ workspaceId, revisions, colors, onFileHistory }: ChangeProps & {
+  onFileHistory: (path: string) => void;
+}) {
   const read = useRpc(changeSummary);
   const [openPath, setOpenPath] = useState<string | null>(null);
+  const [menuPath, setMenuPath] = useState<string | null>(null);
   const overview = useQuery({
     queryKey: ["better-git", "changes", workspaceId, revisions],
     queryFn: () => read({ workspaceId, ...revisions }),
@@ -41,16 +44,32 @@ export function ChangeDetails({ workspaceId, revisions, colors }: ChangeProps) {
         const status = file.status[0];
         return (
           <View key={file.path} style={{ borderTopWidth: 1, borderColor: colors.border }}>
-            <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }}
-              onPress={() => setOpenPath(open ? null : file.path)}
-              style={{ paddingVertical: 8, flexDirection: "row", gap: 8 }}>
-              <Text style={{ color: status === "A" ? colors.statusSuccess : status === "D" ? colors.statusDanger : colors.accent }}>
-                {statusLabels[status] ?? status}
-              </Text>
-              <Text style={{ color: colors.foreground, flex: 1 }}>
-                {file.previousPath ? `${file.previousPath} → ${file.path}` : file.path}
-              </Text>
-            </Pressable>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }}
+                onPress={() => setOpenPath(open ? null : file.path)}
+                style={{ flex: 1, paddingVertical: 8, flexDirection: "row", gap: 8 }}>
+                <Text style={{ color: status === "A" ? colors.statusSuccess : status === "D" ? colors.statusDanger : colors.accent }}>
+                  {statusLabels[status] ?? status}
+                </Text>
+                <Text style={{ color: colors.foreground, flex: 1 }}>
+                  {file.previousPath ? `${file.previousPath} → ${file.path}` : file.path}
+                </Text>
+              </Pressable>
+              <GitButton colors={colors} label="⋯" accessibilityLabel={`${file.path} 的文件操作`}
+                selected={menuPath === file.path} onPress={() => setMenuPath(menuPath === file.path ? null : file.path)} />
+            </View>
+            {menuPath === file.path && (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingBottom: 8 }}>
+                <GitButton colors={colors} label="查找此文件的历史" onPress={() => {
+                  setMenuPath(null);
+                  onFileHistory(file.path);
+                }} />
+                {file.previousPath && <GitButton colors={colors} label="查找原路径的历史" onPress={() => {
+                  setMenuPath(null);
+                  onFileHistory(file.previousPath!);
+                }} />}
+              </View>
+            )}
             {open && <Patch workspaceId={workspaceId} revisions={revisions} colors={colors} file={file} />}
           </View>
         );

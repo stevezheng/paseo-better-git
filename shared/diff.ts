@@ -1,12 +1,11 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { oidSchema, workspaceIdSchema } from "./git.ts";
+import { gitPathSchema, oidSchema, workspaceIdSchema } from "./git.ts";
 
-const pathSchema = z.string().min(1).refine((path) => !path.includes("\0"));
 const fileSchema = z.object({
   status: z.string(),
-  path: pathSchema,
-  previousPath: pathSchema.nullable(),
+  path: gitPathSchema,
+  previousPath: gitPathSchema.nullable(),
 });
 
 const revisionsSchema = z.object({ base: oidSchema.nullable(), target: oidSchema });

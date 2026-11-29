@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { filterCommits } from "../client/keyword.ts";
 import { layoutGraph } from "../client/lanes.ts";
 import { git } from "./git.ts";
 import { readGraph } from "./history.ts";
@@ -24,7 +25,9 @@ test("scopes, read-only preview, and a stable graph spanning pages", async (cont
   const merged = await commit("merged branch", root);
   const main = await commit("main branch", root);
   const merge = await commit("merge", main, merged);
-  const feature = await commit("local feature", root);
+  const newBlob = (await git(cwd, ["hash-object", "-w", "--stdin"], { stdin: "feature contents\n" })).trim();
+  const featureTree = (await git(cwd, ["mktree"], { stdin: `100644 blob ${newBlob}\ttracked.txt\n` })).trim();
+  const feature = await run(["commit-tree", featureTree, "-p", root, "-m", "Separate change", "-m", "Body search match."]);
   const remote = await commit("remote branch", root);
   const tagged = await commit("tagged commit", root);
   await run(["branch", "feature", feature]);
@@ -64,4 +67,15 @@ test("scopes, read-only preview, and a stable graph spanning pages", async (cont
   const preview = await readGraph(cwd, { scope: "all", preview: "refs/heads/feature", cursor: null });
   assert.deepEqual(preview.commits.map(({ oid }) => oid), [feature, root]);
   assert.equal(await run(["rev-parse", "HEAD"]), nextTip);
+
+  const refs = new Map([[feature, all.snapshot!.refs.filter(({ oid }) => oid === feature)]]);
+  for (const keyword of ["separate change", "BODY SEARCH MATCH", feature.slice(0, 8), "feature"]) {
+    assert.deepEqual(filterCommits(preview.commits, refs, keyword).map(({ oid }) => oid), [feature]);
+  }
+  assert.equal(filterCommits(preview.commits, refs, "fixture author").length, 2);
+  assert.equal(filterCommits(current.commits, refs, "root").length, 0);
+  const branchHistory = await readGraph(cwd, { scope: "branch", preview: null, cursor: null, path: "tracked.txt" });
+  assert.deepEqual(branchHistory.commits.map(({ oid }) => oid), [root]);
+  const localHistory = await readGraph(cwd, { scope: "local", preview: null, cursor: null, path: "tracked.txt" });
+  assert.deepEqual(localHistory.commits.map(({ oid }) => oid), [feature, root]);
 });

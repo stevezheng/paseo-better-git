@@ -10,7 +10,7 @@ Better Git 是 Paseo 的独立工作区标签页，用于查看多分支提交�
 
 - [x] `add-workspace-commit-graph` — 在工作区查看分支关系、提交和未提交改动
 - [x] `add-commit-details-and-comparison` — 查看单次提交详情并对比任意两次提交（依赖 `add-workspace-commit-graph`）
-- [ ] `add-git-history-search` — 按关键词或文件路径追查历史（依赖 `add-workspace-commit-graph`、`add-commit-details-and-comparison`）
+- [x] `add-git-history-search` — 按关键词或文件路径追查历史（依赖 `add-workspace-commit-graph`、`add-commit-details-and-comparison`）
 - [ ] `add-safe-branch-and-fetch-actions` — 从提交建分支、安全切换分支及手动 Fetch（依赖 `add-workspace-commit-graph`）
 
 ## 变更说明

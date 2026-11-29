@@ -5,6 +5,7 @@ export const oidSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 export const scopeSchema = z.enum(["branch", "local", "all"]);
 const revisionSchema = z.string().regex(/^refs\/(?:heads|remotes)\/[^\x00-\x20]+$/);
 export const workspaceIdSchema = z.string().min(1);
+export const gitPathSchema = z.string().min(1).refine((path) => !path.includes("\0"));
 
 const refSchema = z.object({
   name: z.string(),
@@ -17,6 +18,7 @@ const commitSchema = z.object({
   oid: oidSchema,
   parents: z.array(oidSchema),
   subject: z.string(),
+  body: z.string(),
   author: z.string(),
   date: z.string(),
 });
@@ -30,6 +32,7 @@ const historyInputSchema = z.object({
   scope: scopeSchema,
   preview: revisionSchema.nullable(),
   cursor: cursorSchema.nullable(),
+  path: gitPathSchema.optional(),
 });
 
 const snapshotSchema = z.object({

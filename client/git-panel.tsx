@@ -1,5 +1,5 @@
 import { type PluginWorkspacePanelProps, useRpc, useTabState, useWorkspace } from "@getpaseo/plugin/client";
-import { FlatList, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
+import { FlatList, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
@@ -8,6 +8,7 @@ import { type GitRef, type HistoryCursor, type Scope, oidSchema, scopeSchema, wo
 import { ChangeDetails } from "./change-details.tsx";
 import { GitButton } from "./controls.tsx";
 import { CommitRow, getGraphWidth } from "./graph-row.tsx";
+import { filterCommits } from "./keyword.ts";
 import { layoutGraph } from "./lanes.ts";
 
 const tabSchema = z.object({
@@ -25,22 +26,24 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
   const [state, setState] = useTabState(tab, tabSchema, initialTab);
   const [showBranches, setShowBranches] = useState(false);
   const [comparison, setComparison] = useState<{ base: string; target: string } | null>(null);
+  const [mode, setMode] = useState<"keyword" | "path" | null>(null);
+  const [searchText, setSearchText] = useState("");
+  const [path, setPath] = useState<string>();
   const [width, setWidth] = useState(0);
   const visible = useRef<boolean | null>(null);
   const read = useRpc(workspaceGraph);
   const { scope, preview, selected, base } = state;
   const graph = useInfiniteQuery({
-    queryKey: ["better-git", host.id, workspaceId, scope, preview],
+    queryKey: ["better-git", host.id, workspaceId, scope, preview, path ?? null],
     enabled: kind === "git",
     initialPageParam: null as HistoryCursor | null,
-    queryFn: ({ pageParam }) => read({ workspaceId, scope, preview, cursor: pageParam }),
+    queryFn: ({ pageParam }) => read({ workspaceId, scope, preview, cursor: pageParam, ...(path && { path }) }),
     getNextPageParam: (page) => page.next,
     refetchOnMount: "always",
     retry: false,
   });
   const snapshot = graph.data?.pages[0]?.snapshot;
-  const rows = useMemo(() => layoutGraph(graph.data?.pages.flatMap((page) => page.commits) ?? []), [graph.data]);
-  const graphWidth = getGraphWidth(rows.reduce((columns, row) => Math.max(columns, row.width), 1));
+  const commits = useMemo(() => graph.data?.pages.flatMap((page) => page.commits) ?? [], [graph.data]);
   const refsByOid = useMemo(() => {
     const result = new Map<string, GitRef[]>();
     for (const ref of snapshot?.refs ?? []) {
@@ -50,10 +53,27 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
     }
     return result;
   }, [snapshot]);
+  const keyword = mode === "keyword" ? searchText.trim() : "";
+  const rows = useMemo(() => {
+    const results = filterCommits(commits, refsByOid, keyword);
+    return layoutGraph(keyword || path ? results.map((commit) => ({ ...commit, parents: [] })) : results);
+  }, [commits, refsByOid, keyword, path]);
+  const graphWidth = getGraphWidth(rows.reduce((columns, row) => Math.max(columns, row.width), 1));
   const branch = snapshot?.branch ?? (snapshot?.head ? `HEAD ${snapshot.head.slice(0, 8)}` : "当前分支");
   const previewRef = snapshot?.refs.find((ref) => ref.name === preview);
   const refresh = () => void graph.refetch();
   const labelStyle = { color: colors.foregroundMuted, fontSize: 12 };
+  const setSearchMode = (next: typeof mode) => {
+    setMode(next);
+    setSearchText("");
+    setPath(undefined);
+  };
+  const openFileHistory = (file: string) => {
+    setMode("path");
+    setSearchText(file);
+    setPath(file);
+    setComparison(null);
+  };
 
   const list = (
     <FlatList
@@ -75,21 +95,23 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
                   onPress={() => setComparison({ base, target: selected })} />}
               </View>
               <ChangeDetails key={selected} workspaceId={workspaceId} colors={colors}
-                revisions={{ base: null, target: selected }} />
+                revisions={{ base: null, target: selected }} onFileHistory={openFileHistory} />
             </View>
           )}
         </CommitRow>
       )}
       onEndReached={() => {
-        if (graph.hasNextPage && !graph.isFetching && !graph.isFetchNextPageError) {
+        if (!keyword && graph.hasNextPage && !graph.isFetching && !graph.isFetchNextPageError) {
           void graph.fetchNextPage();
         }
       }}
       onEndReachedThreshold={0.25}
       ListEmptyComponent={graph.isPending ? <ActivityIndicator color={colors.accent} /> : (
-        <Text style={{ ...labelStyle, padding: 12 }}>{graph.isError ? "无法读取提交" : "此范围没有提交"}</Text>
+        <Text style={{ ...labelStyle, padding: 12 }}>
+          {graph.isError ? "无法读取提交" : keyword || path ? "没有匹配的提交" : "此范围没有提交"}
+        </Text>
       )}
-      ListFooterComponent={graph.isFetchingNextPage ? <ActivityIndicator color={colors.accent} /> : graph.hasNextPage ? (
+      ListFooterComponent={graph.isFetchingNextPage ? <ActivityIndicator color={colors.accent} /> : !keyword && graph.hasNextPage ? (
         <GitButton colors={colors} label={graph.isFetchNextPageError ? "重试加载" : "加载更早提交"}
           disabled={graph.isFetching} onPress={() => void graph.fetchNextPage()} />
       ) : null}
@@ -112,6 +134,8 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
             disabled={!snapshot} onPress={() => setShowBranches(true)} />
           <GitButton colors={colors} label="刷新" icon="RefreshCw" disabled={kind !== "git" || graph.isFetching}
             onPress={refresh} />
+          <GitButton colors={colors} label={mode ? "关闭搜索" : "搜索"} icon="Search"
+            disabled={kind !== "git"} onPress={() => setSearchMode(mode ? null : "keyword")} />
         </View>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
           {(Object.keys(scopes) as Scope[]).map((value) => (
@@ -131,13 +155,37 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
           <Text style={labelStyle}>
             {snapshot.changed || snapshot.untracked
               ? `未提交改动 · ${snapshot.changed} 个已跟踪 · ${snapshot.untracked} 个未跟踪`
-              : "工作区干净"} · 已加载 {rows.length} 条提交
+              : "工作区干净"} · 已加载 {commits.length} 条提交
           </Text>
         )}
         {base && (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Text style={labelStyle}>基准 {base.slice(0, 8)}</Text>
             <GitButton colors={colors} label="清除基准" onPress={() => setState({ ...state, base: null })} />
+          </View>
+        )}
+        {mode && (
+          <View style={{ gap: 6 }}>
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              <GitButton colors={colors} label="关键词" selected={mode === "keyword"}
+                onPress={() => mode !== "keyword" && setSearchMode("keyword")} />
+              <GitButton colors={colors} label="文件路径" selected={mode === "path"}
+                onPress={() => mode !== "path" && setSearchMode("path")} />
+            </View>
+            <View style={{ flexDirection: "row", gap: 6 }}>
+              <TextInput value={searchText} onChangeText={setSearchText}
+                accessibilityLabel={mode === "keyword" ? "搜索已加载提交" : "搜索文件路径"}
+                placeholder={mode === "keyword" ? "提交说明、作者、哈希或分支名" : "仓库相对路径"}
+                placeholderTextColor={colors.foregroundMuted}
+                autoCorrect={false} autoCapitalize="none" onSubmitEditing={() => mode === "path" && searchText && openFileHistory(searchText)}
+                style={{ flex: 1, minWidth: 0, color: colors.foreground, borderColor: colors.border,
+                  borderWidth: 1, borderRadius: 5, padding: 6, fontSize: 13 }} />
+              {mode === "path" && <GitButton colors={colors} label="查找" disabled={!searchText}
+                onPress={() => openFileHistory(searchText)} />}
+            </View>
+            {mode === "keyword"
+              ? <Text style={labelStyle}>在 {commits.length} 条已加载提交中搜索{keyword ? ` · ${rows.length} 条匹配` : ""}</Text>
+              : path && <Text style={labelStyle}>文件历史 · {previewRef?.label ?? scopes[scope]} · {path}</Text>}
           </View>
         )}
         {graph.error && <Text accessibilityRole="alert" style={{ ...labelStyle, color: colors.statusDanger }}>{graph.error.message}</Text>}
@@ -168,7 +216,7 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
               <GitButton colors={colors} label="交换方向" icon="ArrowLeftRight"
                 onPress={() => setComparison({ base: comparison.target, target: comparison.base })} />
               <ChangeDetails key={`${comparison.base}/${comparison.target}`} workspaceId={workspaceId}
-                revisions={comparison} colors={colors} />
+                revisions={comparison} colors={colors} onFileHistory={openFileHistory} />
             </View>
           )}
         </Modal.Content>
