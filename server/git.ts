@@ -86,7 +86,7 @@ export function git(cwd: string, args: string[], options?: { stdin?: string; tim
   });
 }
 
-export async function* gitRecords(cwd: string, args: string[], columns: number, stdin: string) {
+async function* gitChunks(cwd: string, args: string[], stdin?: string) {
   const child = spawn("git", args, { cwd, env: gitEnvironment() });
   let failure: Error | undefined;
   let stderr = "";
@@ -103,30 +103,54 @@ export async function* gitRecords(cwd: string, args: string[], columns: number, 
 
   try {
     child.stdin.end(stdin);
-    let field = "";
-    let record: string[] = [];
-    for await (const chunk of child.stdout.setEncoding("utf8") as AsyncIterable<string>) {
-      let start = 0;
-      for (let end = chunk.indexOf("\0"); end !== -1; end = chunk.indexOf("\0", start)) {
-        if (field.length + end - start > gitOutputLimit) throw new Error("Git 输出字段超出大小限制。");
-        record.push(field + chunk.slice(start, end));
-        field = "";
-        start = end + 1;
-        if (record.length === columns) {
-          yield record;
-          record = [];
+    yield* child.stdout.setEncoding("utf8") as AsyncIterable<string>;
+  } finally {
+    const cancelled = !child.stdout.readableEnded && child.exitCode === null && child.kill("SIGKILL");
+    const code = await closed;
+    clearTimeout(timer);
+    if (failure) throw failure;
+    if (code !== 0 && !(cancelled && child.signalCode === "SIGKILL")) {
+      throw new Error(stderr.trim() || "Git 命令执行失败。");
+    }
+  }
+}
+
+export async function gitPreview(cwd: string, args: string[], charLimit: number, lineLimit = Infinity) {
+  let text = "";
+  let lines = 1;
+  for await (const chunk of gitChunks(cwd, args)) {
+    let end = Math.min(chunk.length, charLimit - text.length);
+    if (Number.isFinite(lineLimit)) {
+      for (let pos = chunk.indexOf("\n"); pos >= 0 && pos < end; pos = chunk.indexOf("\n", pos + 1)) {
+        if (++lines > lineLimit) {
+          end = pos;
+          break;
         }
       }
-      field += chunk.slice(start);
-      if (field.length > gitOutputLimit) throw new Error("Git 输出字段超出大小限制。");
     }
-    const code = await closed;
-    if (failure) throw failure;
-    if (code !== 0) throw new Error(stderr.trim() || "Git 命令执行失败。");
-    if (field || record.length) throw new Error("Git 输出不完整。");
-  } finally {
-    clearTimeout(timer);
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    await closed;
+    text += chunk.slice(0, end);
+    if (end < chunk.length) return { text: text.replace(/[\uD800-\uDBFF]$/, ""), truncated: true };
   }
+  return { text, truncated: false };
+}
+
+export async function* gitRecords(cwd: string, args: string[], columns: number, stdin: string) {
+  let field = "";
+  let record: string[] = [];
+  for await (const chunk of gitChunks(cwd, args, stdin)) {
+    let start = 0;
+    for (let end = chunk.indexOf("\0"); end !== -1; end = chunk.indexOf("\0", start)) {
+      if (field.length + end - start > gitOutputLimit) throw new Error("Git 输出字段超出大小限制。");
+      record.push(field + chunk.slice(start, end));
+      field = "";
+      start = end + 1;
+      if (record.length === columns) {
+        yield record;
+        record = [];
+      }
+    }
+    field += chunk.slice(start);
+    if (field.length > gitOutputLimit) throw new Error("Git 输出字段超出大小限制。");
+  }
+  if (field || record.length) throw new Error("Git 输出不完整。");
 }

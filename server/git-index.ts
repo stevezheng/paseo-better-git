@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { lstat, readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
-import { git } from "./git.ts";
+import { git, gitPreview } from "./git.ts";
 
 const unmergedCodes = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
 const operationFiles = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"];
@@ -95,15 +96,40 @@ export async function actionPatch(cwd: string, path: string, kind: "staged" | "u
   const file = index.files.find((candidate) => candidate.path === path);
   if (!file) throw new Error("该文件当前没有改动。");
   const diffArgs = ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color"];
-  let text: string;
   if (kind === "unstaged" && file.unstaged === "?") {
-    const target = await checkoutFile(cwd, path);
-    if (!target || target.size > patchLimit) return { text: "此文件无法预览或超出预览大小。", truncated: true };
-    const content = await readFile(target.target);
-    text = content.includes(0) ? "二进制文件" : content.toString("utf8");
-  } else {
-    text = await git(cwd, [...diffArgs, ...(kind === "staged" ? ["--cached"] : kind === "conflict" ? ["--cc"] : []),
-      "--", path]);
+    const preview = await readCheckoutPreview(cwd, path, patchLimit, patchLimit);
+    if (!preview || preview.truncated) return { text: "此文件无法预览或超出预览大小。", truncated: true };
+    return { text: preview.binary ? "二进制文件" : preview.text, truncated: false };
   }
-  return { text: text.slice(0, patchLimit), truncated: text.length > patchLimit };
+  return gitPreview(cwd, [...diffArgs, ...(kind === "staged" ? ["--cached"] : kind === "conflict" ? ["--cc"] : []),
+    "--", path], patchLimit);
+}
+
+export async function readCheckoutPreview(cwd: string, path: string, byteLimit: number, probeSize: number) {
+  const file = await checkoutFile(cwd, path);
+  if (!file) return null;
+  const handle = await open(file.target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) return null;
+    const chunks: Buffer[] = [];
+    let size = 0;
+    while (size <= byteLimit) {
+      const length = Math.min(size < probeSize ? probeSize - size : 65_536, byteLimit + 1 - size);
+      const buffer = Buffer.allocUnsafe(length);
+      const { bytesRead } = await handle.read(buffer, 0, length, null);
+      if (!bytesRead) break;
+      const bytes = buffer.subarray(0, bytesRead);
+      if (size < probeSize && bytes.includes(0)) return { binary: true, text: "", truncated: stat.size > byteLimit };
+      chunks.push(bytes);
+      size += bytesRead;
+    }
+    const truncated = size > byteLimit;
+    const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+      Buffer.concat(chunks, Math.min(byteLimit, size)), { stream: truncated },
+    );
+    return { binary: false, text, truncated };
+  } finally {
+    await handle.close();
+  }
 }

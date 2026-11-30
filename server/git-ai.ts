@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { git } from "./git.ts";
+import { git, gitPreview } from "./git.ts";
 import { checkoutFile, readIndex, requireRevision } from "./git-index.ts";
 import { activeMerge } from "./git-sync.ts";
 
@@ -70,10 +70,10 @@ export async function draftCommitMessage(cwd: string, revision: string, model: s
   const index = await readIndex(cwd);
   requireRevision(index.revision, revision);
   if (index.busyGit || !index.files.some((file) => file.staged)) throw new Error("请先暂存要提交的改动。");
-  const patch = await git(cwd, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"]);
+  const patch = await gitPreview(cwd, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"], maxPromptChars);
   const paths = index.files.filter((file) => file.staged).map(({ path, staged }) => ({ path, staged }));
   const { message } = await generate(model, "Write a concise Simplified Chinese Conventional Commit message describing the staged diff. Return {\"message\": \"…\"}.",
-    JSON.stringify({ paths, diff: patch.slice(0, maxPromptChars), truncated: patch.length > maxPromptChars }),
+    JSON.stringify({ paths, diff: patch.text, truncated: patch.truncated }),
     messageSchema);
   requireRevision((await readIndex(cwd)).revision, revision);
   return { message };
