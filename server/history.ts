@@ -1,9 +1,11 @@
-import type { Commit, GitRef, GitSnapshot, HistoryInput } from "../shared/git.ts";
-import { git, readStatus, readWorktrees } from "./git.ts";
+import type { Commit, GitSnapshot, HistoryInput } from "../shared/git.ts";
+import { advanceGraph, startGraph } from "../shared/git-topology.ts";
+import { historyPageSize } from "../shared/history-limits.ts";
+import { git, gitOutputLimit, gitRecords, readStatus, readWorktrees } from "./git.ts";
 
-const pageSize = 500;
+const logOptions = ["--no-show-signature", "--no-notes", "--no-color", "--no-patch", "-z"];
 
-async function readSnapshot(cwd: string): Promise<GitSnapshot> {
+export async function readSnapshot(cwd: string): Promise<GitSnapshot> {
   const [status, refs, { mainCheckout, occupied }] = await Promise.all([
     readStatus(cwd),
     git(cwd, [
@@ -23,37 +25,44 @@ async function readSnapshot(cwd: string): Promise<GitSnapshot> {
   return snapshot;
 }
 
-function tipsFor(snapshot: GitSnapshot, { scope, preview }: HistoryInput) {
-  const selected = preview && snapshot.refs.find((ref) => ref.name === preview && ref.kind !== "tag");
-  if (selected) return [selected.oid];
-  const refs = scope === "branch" ? [] : snapshot.refs.filter((ref: GitRef) =>
-    scope === "all" || ref.kind === "branch",
-  );
-  return [...new Set([...(snapshot.head ? [snapshot.head] : []), ...refs.map((ref) => ref.oid)])];
-}
-
-export async function readGraph(cwd: string, input: HistoryInput) {
-  const { cursor, path } = input;
-  const snapshot = cursor ? null : await readSnapshot(cwd);
-  const tips = cursor?.tips ?? tipsFor(snapshot!, input);
-  const offset = cursor?.offset ?? 0;
+export async function readGraph(cwd: string, { tips, offset, withBoundary, path }: HistoryInput) {
+  const prefixSize = withBoundary && !path ? offset : 0;
+  const boundary = prefixSize ? startGraph() : null;
   const commits: Commit[] = [];
   if (tips.length) {
-    const output = await git(cwd, [
-      "--literal-pathspecs", "log", "--topo-order", "--no-show-signature", "--no-notes", "--no-color",
-      "-z", "--format=%H%x00%P%x00%s%x00%b%x00%an%x00%aI",
-      `--max-count=${pageSize + 1}`, `--skip=${offset}`, "--stdin",
+    const records = gitRecords(cwd, [
+      "--literal-pathspecs", "log", "--topo-order", ...logOptions, "--format=%H%x00%P%x00%s%x00%an%x00%aI",
+      `--max-count=${prefixSize + historyPageSize + 1}`, `--skip=${offset - prefixSize}`, "--stdin",
       ...(path ? ["--full-history", "--", path] : ["--"]),
-    ], { stdin: `${tips.join("\n")}\n` });
-    const fields = output.split("\0");
-    for (let index = 0; index + 5 < fields.length; index += 6) {
-      const [oid, parents, subject, body, author, date] = fields.slice(index, index + 6);
-      commits.push({ oid, parents: parents ? parents.split(" ") : [], subject, body, author, date });
+    ], 5, `${tips.join("\n")}\n`);
+    let remaining = prefixSize;
+    let pageBytes = 0;
+    for await (const [oid, parentIds, subject, author, date] of records) {
+      const parents = parentIds ? parentIds.split(" ") : [];
+      if (boundary && remaining > 0) {
+        advanceGraph(boundary, { oid, parents });
+        remaining--;
+      } else {
+        pageBytes += oid.length + parentIds.length + Buffer.byteLength(subject) + Buffer.byteLength(author) + date.length;
+        if (pageBytes > gitOutputLimit) throw new Error("提交摘要超出分页大小限制。");
+        commits.push({ oid, parents, subject, author, date });
+      }
     }
   }
-  return {
-    snapshot,
-    commits: commits.slice(0, pageSize),
-    next: commits.length > pageSize ? { offset: offset + pageSize, tips } : null,
-  };
+  const next = commits.length > historyPageSize ? offset + historyPageSize : null;
+  if (next !== null) commits.pop();
+  return { boundary, commits, next };
+}
+
+export async function readBodyMatches(cwd: string, oids: string[], keyword: string) {
+  const needle = keyword.trim().toLowerCase();
+  if (!oids.length || !needle) return [];
+  const records = gitRecords(cwd, [
+    "log", "--no-walk=unsorted", ...logOptions, "--format=%H%x00%b", "--stdin", "--",
+  ], 2, `${oids.join("\n")}\n`);
+  const matches: string[] = [];
+  for await (const [oid, body] of records) {
+    if (body.toLowerCase().includes(needle)) matches.push(oid);
+  }
+  return matches;
 }

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { runBranchAction } from "./branch-actions.ts";
 import { git } from "./git.ts";
-import { readGraph } from "./history.ts";
+import { readSnapshot } from "./history.ts";
 
 test("branch creation preserves HEAD and switching checks the real worktree", async (context) => {
   const root = await mkdtemp(join(tmpdir(), "better-git-branches-"));
@@ -75,13 +75,13 @@ test("fetch updates remote references and a failed fetch keeps the current branc
   const head = await run(["rev-parse", "HEAD"]);
   await run(["push", remote, "HEAD:refs/heads/from-remote"]);
   await run(["remote", "add", "origin", remote]);
-  const graph = () => readGraph(cwd, { scope: "all", preview: null, cursor: null });
+  const snapshot = () => readSnapshot(cwd);
   const remoteRef = "refs/remotes/origin/from-remote";
-  assert.equal((await graph()).snapshot?.refs.some(({ name }) => name === remoteRef), false);
+  assert.equal((await snapshot()).refs.some(({ name }) => name === remoteRef), false);
   await runBranchAction(cwd, { kind: "fetch" });
-  assert.equal((await graph()).snapshot?.refs.find(({ name }) => name === remoteRef)?.oid, head);
+  assert.equal((await snapshot()).refs.find(({ name }) => name === remoteRef)?.oid, head);
   await run(["remote", "set-url", "origin", join(root, "missing.git")]);
   await assert.rejects(runBranchAction(cwd, { kind: "fetch" }), /does not appear to be a git repository/);
-  assert.equal((await graph()).snapshot?.refs.find(({ name }) => name === remoteRef)?.oid, head);
+  assert.equal((await snapshot()).refs.find(({ name }) => name === remoteRef)?.oid, head);
   assert.equal(await run(["rev-parse", "HEAD"]), head);
 });

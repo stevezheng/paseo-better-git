@@ -5,7 +5,6 @@ export function filterCommits(commits: readonly Commit[], refs: ReadonlyMap<stri
   if (!keyword) return commits;
   return commits.filter((commit) => [
     commit.subject,
-    commit.body,
     commit.author,
     commit.oid,
     ...(refs.get(commit.oid) ?? []).filter((ref) => ref.kind !== "tag").map((ref) => ref.label),
