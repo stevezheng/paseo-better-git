@@ -1,11 +1,11 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
-import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { changeSummary, filePatch, type ChangedFile, type Revisions } from "../shared/diff.ts";
 import { GitButton } from "./controls.tsx";
+import { DiffViewport } from "./diff-viewport.tsx";
 
 type ChangeProps = {
   workspaceId: string;
@@ -84,24 +84,27 @@ function Patch({ workspaceId, revisions, colors, file }: ChangeProps & { file: C
     queryKey: ["better-git", "patch", workspaceId, revisions, file],
     queryFn: () => read({ workspaceId, ...revisions, file }),
     staleTime: Infinity,
+    gcTime: 0,
     retry: false,
   });
+  const lines = useMemo(() => (patch.data?.text || "无逐行差异").split("\n"), [patch.data?.text]);
   if (patch.isPending) return <ActivityIndicator color={colors.accent} />;
   if (patch.isError) return <QueryError colors={colors} error={patch.error} retry={patch.refetch} />;
   const { text, truncated } = patch.data;
   return (
     <View style={{ padding: 8, backgroundColor: colors.surface0, gap: 6 }}>
-      <ScrollView horizontal>
-        <Text selectable style={{ fontFamily: "monospace", fontSize: 12, color: colors.foreground }}>
-          {(text || "无逐行差异").split("\n").map((line, index) => (
-            <Text key={index} style={{
+      <DiffViewport key={file.path} count={lines.length} text={text}>
+        {index => {
+          const line = lines[index];
+          return (
+            <Text selectable style={{ fontFamily: "monospace", fontSize: 12,
               color: line.startsWith("+") ? colors.statusSuccess :
                 line.startsWith("-") ? colors.statusDanger :
                 line.startsWith("@@") ? colors.accent : colors.foreground,
-            }}>{index > 0 ? "\n" : ""}{line}</Text>
-          ))}
-        </Text>
-      </ScrollView>
+            }}>{line}</Text>
+          );
+        }}
+      </DiffViewport>
       {truncated && <Text style={{ color: colors.foregroundMuted }}>Diff 较长，已截断显示。</Text>}
     </View>
   );
