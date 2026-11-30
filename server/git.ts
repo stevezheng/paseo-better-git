@@ -103,9 +103,10 @@ async function* gitChunks(cwd: string, args: string[], stdin?: string) {
 
   try {
     child.stdin.end(stdin);
-    yield* child.stdout.setEncoding("utf8") as AsyncIterable<string>;
+    yield* child.stdout.setEncoding("utf8").iterator({ destroyOnReturn: false }) as AsyncIterable<string>;
   } finally {
     const cancelled = !child.stdout.readableEnded && child.exitCode === null && child.kill("SIGKILL");
+    if (!child.stdout.readableEnded) child.stdout.destroy();
     const code = await closed;
     clearTimeout(timer);
     if (failure) throw failure;
