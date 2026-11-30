@@ -76,7 +76,7 @@ export function git(cwd: string, args: string[], options?: { stdin?: string; tim
       timeout: options?.timeout ?? defaultTimeout,
     }, (error, stdout, stderr) => {
       if (error) {
-        reject(new Error(stderr.trim() || (error.killed ? "Git 操作超时。" : error.message)));
+        reject(Object.assign(new Error(stderr.trim() || (error.killed ? "Git 操作超时。" : error.message)), { stdout }));
       } else {
         resolve(stdout);
       }

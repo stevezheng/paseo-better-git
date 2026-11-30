@@ -6,8 +6,10 @@ import { changeSummary, filePatch } from "./shared/diff.ts";
 import { readChanges, readPatch } from "./server/diff.ts";
 import { branchAction } from "./shared/branch-actions.ts";
 import { runBranchAction } from "./server/branch-actions.ts";
+import { registerGitActions, runExclusiveGit } from "./server/git-actions.ts";
 
 export default function contribute(server: PluginServerContext): ReturnType<PluginServerContribution> {
+  registerGitActions(server);
   server.handle(workspaceSnapshot, async ({ workspaceId }, { paseo }) =>
     readSnapshot((await workspaceCheckout(paseo, workspaceId)).cwd),
   );
@@ -25,7 +27,7 @@ export default function contribute(server: PluginServerContext): ReturnType<Plug
   );
   server.handle(branchAction, async ({ workspaceId, action }, { paseo }) => {
     const { cwd, isolated } = await workspaceCheckout(paseo, workspaceId);
-    return runBranchAction(cwd, action, isolated);
+    return runExclusiveGit(cwd, () => runBranchAction(cwd, action, isolated));
   });
   return () => {};
 }

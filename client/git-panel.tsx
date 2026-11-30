@@ -9,6 +9,7 @@ import { type GitRef, type Scope, oidSchema, scopeSchema } from "../shared/git.t
 import { BranchPicker, CreateBranchDialog } from "./branch-dialogs.tsx";
 import { ChangeDetails } from "./change-details.tsx";
 import { GitButton } from "./controls.tsx";
+import { GitActionsPanel, gitActionsKey } from "./git-actions-panel.tsx";
 import { CommitRow, getGraphWidth } from "./graph-row.tsx";
 import { filterCommits } from "./keyword.ts";
 import { layoutGraph } from "./lanes.ts";
@@ -48,6 +49,7 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
       if (action.kind === "switch") {
         setShowBranches(false);
         if (preview) setState({ ...state, preview: null });
+        void queryClient.invalidateQueries({ queryKey: gitActionsKey(host.id, workspaceId) });
       }
       return queryClient.invalidateQueries({ queryKey: history.snapshotKey });
     },
@@ -78,7 +80,10 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
   const graphWidth = getGraphWidth(rows.reduce((columns, row) => Math.max(columns, row.width), 1));
   const branch = snapshot?.branch ?? (snapshot?.head ? `HEAD ${snapshot.head.slice(0, 8)}` : "当前分支");
   const previewRef = snapshot?.refs.find((ref) => ref.name === preview);
-  const refresh = history.refresh;
+  const refresh = () => {
+    history.refresh();
+    return queryClient.invalidateQueries({ queryKey: gitActionsKey(host.id, workspaceId) });
+  };
   const labelStyle = { color: colors.foregroundMuted, fontSize: 12 };
   const setSearchMode = (next: typeof mode) => {
     setMode(next);
@@ -150,14 +155,14 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
         if (shown) setWidth(layout.width);
       }}
     >
+      {isGit && <GitActionsPanel key={`${host.id}:${workspaceId}`} hostId={host.id} workspaceId={workspaceId}
+        colors={colors} onChange={refresh} />}
       <View style={{ padding: 10, gap: 8, borderBottomWidth: 1, borderColor: colors.border }}>
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
           <GitButton colors={colors} label={branch} icon="GitBranch"
             disabled={!snapshot} onPress={() => setShowBranches(true)} />
           <GitButton colors={colors} label="刷新" icon="RefreshCw" disabled={!isGit || history.isFetching}
             onPress={refresh} />
-          <GitButton colors={colors} label={mutation.isPending && actionKind === "fetch" ? "Fetching…" : "Fetch"}
-            icon="Download" disabled={!snapshot || mutation.isPending} onPress={() => mutation.mutate({ kind: "fetch" })} />
           <GitButton colors={colors} label={mode ? "关闭搜索" : "搜索"} icon="Search"
             disabled={!isGit} onPress={() => setSearchMode(mode ? null : "keyword")} />
         </View>

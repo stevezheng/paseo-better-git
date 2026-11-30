@@ -1,0 +1,83 @@
+import { randomUUID } from "node:crypto";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  gitActionModels, gitActionPatch, gitActionsState, workspaceGitAction, workspaceGitActionResult,
+  type ActionResult, type GitAction,
+} from "../shared/git-actions.ts";
+import { actionModels, draftCommitMessage, resolveMergeFiles, textGenerator, type GenerateText } from "./git-ai.ts";
+import { actionPatch, changeStage, commitIndex, readIndex } from "./git-index.ts";
+import { activeMerge, executeSync, finishMerge, inspectSync, startMerge, syncTargets } from "./git-sync.ts";
+import { workspaceCheckout } from "./git.ts";
+
+const busyCheckouts = new Set<string>();
+
+export async function runExclusiveGit<Result>(cwd: string, run: () => Promise<Result>) {
+  if (busyCheckouts.has(cwd)) throw new Error("此工作区正在执行 Git 操作，请稍后重试。");
+  busyCheckouts.add(cwd);
+  try {
+    return await run();
+  } finally {
+    busyCheckouts.delete(cwd);
+  }
+}
+
+export async function runGitAction(cwd: string, action: GitAction, generate: GenerateText): Promise<ActionResult> {
+  switch (action.kind) {
+    case "stage":
+    case "unstage":
+      await changeStage(cwd, action.path, action.kind === "stage", action.revision);
+      return {};
+    case "commit":
+      await commitIndex(cwd, action.revision, action.message);
+      return { notice: "已提交暂存的改动。" };
+    case "message":
+      return draftCommitMessage(cwd, action.revision, action.model, generate);
+    case "inspect":
+      return { plan: await inspectSync(cwd, action.operation, action.remote) };
+    case "sync":
+      return executeSync(cwd, action.plan);
+    case "merge":
+      await startMerge(cwd, action.plan);
+      return resolveMergeFiles(cwd, action.model, generate);
+    case "resolve":
+      return resolveMergeFiles(cwd, action.model, generate);
+    case "finish":
+    case "abort":
+      return finishMerge(cwd, action.revision, action.kind === "finish");
+  }
+}
+
+type JobState =
+  | { status: "pending" }
+  | { status: "done"; result: ActionResult }
+  | { status: "error"; error: string };
+
+export function registerGitActions(server: PluginServerContext) {
+  const jobs = new Map<string, { workspaceId: string; state: JobState }>();
+  server.handle(gitActionsState, async ({ workspaceId }, { paseo }) => {
+    const { cwd } = await workspaceCheckout(paseo, workspaceId);
+    const { branch, revision, files, busyGit } = await readIndex(cwd);
+    const [{ remotes, upstream }, merge] = await Promise.all([syncTargets(cwd, branch), activeMerge(cwd)]);
+    return { branch, revision, files, busyGit, remotes, upstream, merge };
+  });
+  server.handle(gitActionPatch, async ({ workspaceId, path, kind }, { paseo }) =>
+    actionPatch((await workspaceCheckout(paseo, workspaceId)).cwd, path, kind));
+  server.handle(gitActionModels, async ({ workspaceId }, { paseo }) =>
+    actionModels(paseo, (await workspaceCheckout(paseo, workspaceId)).cwd));
+  server.handle(workspaceGitAction, async ({ workspaceId, action }, { paseo }) => {
+    const { cwd } = await workspaceCheckout(paseo, workspaceId);
+    const id = randomUUID();
+    const job: { workspaceId: string; state: JobState } = { workspaceId, state: { status: "pending" } };
+    jobs.set(id, job);
+    void runExclusiveGit(cwd, () => runGitAction(cwd, action, textGenerator(paseo, cwd)))
+      .then((result) => { job.state = { status: "done", result }; }, (error: unknown) => {
+        job.state = { status: "error", error: error instanceof Error ? error.message : String(error) };
+      })
+      .finally(() => { setTimeout(() => jobs.delete(id), 300_000).unref(); });
+    return { id };
+  });
+  server.handle(workspaceGitActionResult, ({ workspaceId, id }) => {
+    const job = jobs.get(id);
+    return job?.workspaceId === workspaceId ? job.state : { status: "error" as const, error: "操作记录已失效，请刷新查看 Git 状态。" };
+  });
+}
