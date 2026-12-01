@@ -67,15 +67,27 @@ export function textGenerator(paseo: GitPaseo, cwd: string): GenerateText {
 }
 
 export async function draftCommitMessage(cwd: string, revision: string, model: string, generate: GenerateText) {
-  const index = await readIndex(cwd);
+  let index = await readIndex(cwd);
   requireRevision(index.revision, revision);
-  if (index.busyGit || !index.files.some((file) => file.staged)) throw new Error("请先暂存要提交的改动。");
-  const patch = await gitPreview(cwd, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"], maxPromptChars);
+  if (!index.branch || index.busyGit || index.files.some((file) => file.conflict)) {
+    throw new Error("请切换到分支并完成当前 Git 操作或冲突处理。");
+  }
+  if (!index.files.length) throw new Error("当前没有可提交的改动。");
+  if (!index.files.some((file) => file.staged)) {
+    const { branch, head } = index;
+    await git(cwd, ["add", "--all"]);
+    index = await readIndex(cwd);
+    if (index.branch !== branch || index.head !== head || index.busyGit) {
+      throw new Error("当前分支或 Git 状态已变化，请刷新后重试。");
+    }
+  }
   const paths = index.files.filter((file) => file.staged).map(({ path, staged }) => ({ path, staged }));
+  if (!paths.length) throw new Error("当前没有可提交的改动。");
+  const patch = await gitPreview(cwd, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"], maxPromptChars);
   const { message } = await generate(model, "Write a concise Simplified Chinese Conventional Commit message describing the staged diff. Return {\"message\": \"…\"}.",
     JSON.stringify({ paths, diff: patch.text, truncated: patch.truncated }),
     messageSchema);
-  requireRevision((await readIndex(cwd)).revision, revision);
+  requireRevision((await readIndex(cwd)).revision, index.revision);
   return { message };
 }
 

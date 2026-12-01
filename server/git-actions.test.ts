@@ -59,6 +59,40 @@ test("commits the reviewed index and keeps unstaged edits", async (context) => {
   assert.equal(await readFile(file, "utf8"), "extra unstaged\n");
 });
 
+test("stages all changes for an AI draft when the index is empty", async (context) => {
+  const { cwd } = await fixture(context);
+  await writeFile(join(cwd, ".gitignore"), "ignored.txt\n");
+  await writeFile(join(cwd, "modified.txt"), "before\n");
+  await writeFile(join(cwd, "deleted.txt"), "remove this\n");
+  await git(cwd, ["add", "--all"]);
+  await git(cwd, ["commit", "-m", "initial"]);
+  await writeFile(join(cwd, "modified.txt"), "updated\n");
+  await rm(join(cwd, "deleted.txt"));
+  await writeFile(join(cwd, "untracked.txt"), "new file\n");
+  await writeFile(join(cwd, "ignored.txt"), "ignored file\n");
+
+  const before = await readIndex(cwd);
+  const draft = await runGitAction(cwd, { kind: "message", model: "test/model", revision: before.revision },
+    async (_model, _instruction, data, schema) => {
+      const { paths, diff } = JSON.parse(data);
+      assert.deepEqual(paths, [
+        { path: "deleted.txt", staged: "D" },
+        { path: "modified.txt", staged: "M" },
+        { path: "untracked.txt", staged: "A" },
+      ]);
+      assert.match(diff, /-remove this/);
+      assert.match(diff, /\+updated/);
+      assert.match(diff, /\+new file/);
+      return schema.parse({ message: "feat: 更新测试文件" });
+    });
+  const reviewed = await readIndex(cwd);
+  assert.equal(reviewed.head, before.head);
+  assert.ok(reviewed.files.every((file) => file.staged && !file.unstaged));
+  await runGitAction(cwd, { kind: "commit", revision: reviewed.revision, message: draft.message! }, noModel);
+  assert.equal(await git(cwd, ["show", "-s", "--format=%s", "HEAD"]), "feat: 更新测试文件\n");
+  assert.deepEqual((await readIndex(cwd)).files, []);
+});
+
 test("previews first push, fast-forwards, and requires review before pushing a resolved merge", async (context) => {
   const { root, cwd, remote, peer, setAuthor } = await fixture(context);
   const path = "merge.txt";

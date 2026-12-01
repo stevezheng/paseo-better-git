@@ -143,6 +143,7 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
   const unstaged = state?.files.filter((file) => file.unstaged) ?? [];
   const conflicts = state?.files.filter((file) => file.conflict) ?? [];
   const commitReady = Boolean(state?.branch && staged.length && !state.busyGit);
+  const messageReady = Boolean(state?.branch && state.files.length && !state.busyGit && !conflicts.length);
   const syncReady = Boolean(state?.branch && state.remotes.length && !state.busyGit);
   const label = { color: colors.foregroundMuted, fontSize: 12 };
   const input = { color: colors.foreground, borderWidth: 1, borderColor: colors.border, borderRadius: 5, padding: 7 };
@@ -226,7 +227,8 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
             <TextInput accessibilityLabel="提交说明" placeholder="输入提交说明" placeholderTextColor={colors.foregroundMuted}
               multiline maxLength={8000} value={message} onChangeText={setMessage} editable={!busy}
               style={{ ...input, flex: 1, minWidth: 0, minHeight: 34, maxHeight: 88 }} />
-            <ActionIcon colors={colors} icon="Sparkles" label="AI 生成提交说明" disabled={busy || !commitReady}
+            <ActionIcon colors={colors} icon="Sparkles"
+              label={staged.length ? "AI 生成提交说明" : "暂存全部改动并生成提交说明"} disabled={busy || !messageReady}
               onPress={() => runModelAction({ kind: "message" }, model)} />
             <ActionIcon colors={colors} icon="ChevronDown" label="选择 AI 模型" disabled={busy}
               onPress={() => setShowModels(true)} />
