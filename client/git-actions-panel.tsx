@@ -84,7 +84,6 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
   const preference = useSettings(actionModelSettings);
   const [message, setMessage] = useState("");
   const [expanded, setExpanded] = useState(false);
-  const [showMenu, setShowMenu] = useState(false);
   const [showModels, setShowModels] = useState(false);
   const [pickedModel, setPickedModel] = useState<string>();
   const [deferred, setDeferred] = useState<{ kind: "message" | "resolve" } | { kind: "merge"; plan: SyncPlan }>();
@@ -176,7 +175,6 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
   };
 
   const chooseSync = (operation: Operation) => {
-    setShowMenu(false);
     if (!state) return;
     if (!state.upstream && state.remotes.length > 1) setRemotePicker(operation);
     else mutation.mutate({ kind: "inspect", operation });
@@ -189,22 +187,17 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
   return (
     <View style={{ gap: 6, paddingHorizontal: 10, paddingVertical: 7, borderColor: colors.border, borderBottomWidth: 1 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-        <GitButton colors={colors} icon={expanded ? "ChevronDown" : "ChevronRight"}
-          label={`未提交改动${state ? ` · ${state.files.length}` : ""}`} onPress={() => setExpanded(!expanded)} />
-        <View style={{ flex: 1 }} />
-        {busy && <Text style={label}>{["message", "merge", "resolve"].includes(mutation.variables?.kind ?? "")
-          ? "AI 处理中…" : "Git 处理中…"}</Text>}
-        <ActionIcon colors={colors} icon="Ellipsis" label="Git 操作" disabled={busy}
-          onPress={() => setShowMenu(!showMenu)} />
-      </View>
-      {showMenu && (
-        <View style={{ flexDirection: "row", gap: 5, flexWrap: "wrap" }}>
-          <GitButton colors={colors} label="拉取" disabled={busy || !syncReady} onPress={() => chooseSync("pull")} />
-          <GitButton colors={colors} label="推送" disabled={busy || !syncReady} onPress={() => chooseSync("push")} />
-          <GitButton colors={colors} label="Fetch" disabled={busy || !state?.remotes.length}
-            onPress={() => { setShowMenu(false); mutation.mutate({ kind: "fetch" }); }} />
+        <View style={{ flex: 1, minWidth: 0, alignItems: "flex-start" }}>
+          <GitButton colors={colors} icon={expanded ? "ChevronDown" : "ChevronRight"}
+            label={`未提交改动${state ? ` · ${state.files.length}` : ""}`} onPress={() => setExpanded(!expanded)} />
         </View>
-      )}
+        <GitButton colors={colors} label="拉取" disabled={busy || !syncReady} onPress={() => chooseSync("pull")} />
+        <GitButton colors={colors} label="推送" disabled={busy || !syncReady} onPress={() => chooseSync("push")} />
+        <GitButton colors={colors} label="Fetch" disabled={busy || !state?.remotes.length}
+          onPress={() => mutation.mutate({ kind: "fetch" })} />
+      </View>
+      {busy && <Text style={label}>{["message", "merge", "resolve"].includes(mutation.variables?.kind ?? "")
+        ? "AI 处理中…" : "Git 处理中…"}</Text>}
       {state?.merge ? (
         <View style={{ gap: 6 }}>
           <Text style={label}>合并 {remoteLabel(state.merge)} · {conflicts.length ? `剩余 ${conflicts.length} 个冲突` : "请审核已暂存的合并差异"}</Text>
