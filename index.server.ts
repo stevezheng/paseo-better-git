@@ -7,9 +7,15 @@ import { readChanges, readPatch } from "./server/diff.ts";
 import { branchAction } from "./shared/branch-actions.ts";
 import { runBranchAction } from "./server/branch-actions.ts";
 import { registerGitActions, runExclusiveGit } from "./server/git-actions.ts";
+import { watchWorkingTree } from "./server/working-tree-watch.ts";
+import { workingTreeWatch } from "./shared/working-tree-watch.ts";
 
 export default function contribute(server: PluginServerContext): ReturnType<PluginServerContribution> {
   registerGitActions(server);
+  server.handle(workingTreeWatch, async ({ workspaceId }, { paseo, push, signal }) => {
+    const { cwd } = await workspaceCheckout(paseo, workspaceId);
+    await watchWorkingTree(cwd, signal, () => push({ type: "refresh" }));
+  });
   server.handle(workspaceSnapshot, async ({ workspaceId }, { paseo }) =>
     readSnapshot((await workspaceCheckout(paseo, workspaceId)).cwd),
   );

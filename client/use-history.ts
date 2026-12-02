@@ -63,9 +63,11 @@ export function useHistory(
       if (nextWindow !== null) setPosition({ session, offset: nextWindow });
       else if (graph.hasNextPage) void graph.fetchNextPage({ cancelRefetch: false });
     },
-    refresh: () => {
-      void snapshotQuery.refetch();
-      if (graph.isError && !graph.data) void graph.refetch();
+    refresh: async () => {
+      await Promise.all([
+        snapshotQuery.refetch(),
+        graph.isError && !graph.data ? graph.refetch() : undefined,
+      ]);
     },
   };
 }

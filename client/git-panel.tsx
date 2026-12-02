@@ -1,7 +1,7 @@
 import { type PluginWorkspacePanelProps, useRpc, useTabState, useWorkspace } from "@getpaseo/plugin/client";
 import { FlatList, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { ActivityIndicator, Text, View } from "react-native";
 import { z } from "zod";
 import { branchAction, type BranchAction } from "../shared/branch-actions.ts";
@@ -10,6 +10,7 @@ import { BranchPicker, CreateBranchDialog } from "./branch-dialogs.tsx";
 import { ChangeDetails } from "./change-details.tsx";
 import { GitButton } from "./controls.tsx";
 import { GitActionsPanel, gitActionsKey } from "./git-actions-panel.tsx";
+import { GitAutoRefresh } from "./git-auto-refresh.tsx";
 import { CommitRow, getGraphWidth } from "./graph-row.tsx";
 import { filterCommits } from "./keyword.ts";
 import { layoutGraph } from "./lanes.ts";
@@ -36,7 +37,7 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
   const [searchText, setSearchText] = useState("");
   const [path, setPath] = useState<string>();
   const [width, setWidth] = useState(0);
-  const visible = useRef<boolean | null>(null);
+  const [visible, setVisible] = useState<boolean | null>(null);
   const run = useRpc(branchAction);
   const queryClient = useQueryClient();
   const { scope, preview, selected, base } = state;
@@ -80,9 +81,13 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
   const graphWidth = getGraphWidth(rows.reduce((columns, row) => Math.max(columns, row.width), 1));
   const branch = snapshot?.branch ?? (snapshot?.head ? `HEAD ${snapshot.head.slice(0, 8)}` : "当前分支");
   const previewRef = snapshot?.refs.find((ref) => ref.name === preview);
-  const refresh = () => {
-    history.refresh();
-    return queryClient.invalidateQueries({ queryKey: gitActionsKey(host.id, workspaceId) });
+  const refresh = async () => {
+    await Promise.all([
+      history.refresh(),
+      queryClient.invalidateQueries({ queryKey: ["better-git", "working-changes", workspaceId] }),
+      queryClient.invalidateQueries({ queryKey: ["better-git", "patch", workspaceId, { kind: "working" }] }),
+      queryClient.invalidateQueries({ queryKey: gitActionsKey(host.id, workspaceId) }),
+    ]);
   };
   const labelStyle = { color: colors.foregroundMuted, fontSize: 12 };
   const setSearchMode = (next: typeof mode) => {
@@ -150,11 +155,12 @@ export function GitPanel({ workspaceId, host, tab, theme }: PluginWorkspacePanel
       style={{ flex: 1, backgroundColor: colors.surface0 }}
       onLayout={({ nativeEvent: { layout } }) => {
         const shown = layout.width > 0 && layout.height > 0;
-        if (isGit && shown && visible.current === false) refresh();
-        visible.current = shown;
+        if (isGit && shown && visible === false) void refresh();
+        setVisible(shown);
         if (shown) setWidth(layout.width);
       }}
     >
+      {isGit && visible && <GitAutoRefresh key={`${host.id}:${workspaceId}`} workspaceId={workspaceId} refresh={refresh} />}
       {isGit && <GitActionsPanel key={`${host.id}:${workspaceId}`} hostId={host.id} workspaceId={workspaceId}
         colors={colors} onChange={refresh} />}
       <View style={{ padding: 10, gap: 8, borderBottomWidth: 1, borderColor: colors.border }}>
