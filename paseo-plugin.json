@@ -1,6 +1,15 @@
 {
   "id": "better-git",
+  "name": "Better Git",
+  "description": "Inspect Git commit graphs, branches, and file diffs in Paseo workspaces, with staging, remote sync, and AI-assisted commits, cleanup, and conflict resolution.",
+  "media": ["assets/better-git-panel.png"],
   "requirements": {
     "paseo": ">=0.18.1"
+  },
+  "translations": {
+    "zh-CN": {
+      "name": "Better Git",
+      "description": "在 Paseo 工作区查看 Git 提交图、分支与逐文件差异，支持暂存、远端同步及 AI 辅助提交、清理和合并冲突解决。"
+    }
   }
 }
