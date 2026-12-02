@@ -1,7 +1,135 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { Pressable, Text, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { Animated, Easing, Platform, Pressable, Text, View, type ViewStyle } from "react-native";
 import { type RefPill, withAlpha } from "./graph-helpers.ts";
+
+export function SpinningIcon({
+  size,
+  color,
+  name = "Loader2",
+}: {
+  size: number;
+  color: string;
+  name?: string;
+}) {
+  const rotation = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    rotation.setValue(0);
+    const loop = Animated.loop(
+      Animated.timing(rotation, {
+        toValue: 1,
+        duration: 850,
+        easing: Easing.linear,
+        useNativeDriver: Platform.OS !== "web",
+      }),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [rotation]);
+
+  const rotate = rotation.interpolate({
+    inputRange: [0, 1],
+    outputRange: ["0deg", "360deg"],
+  });
+
+  return (
+    <Animated.View
+      style={{
+        width: size,
+        height: size,
+        alignItems: "center",
+        justifyContent: "center",
+        transform: [{ rotate }],
+      }}
+    >
+      <Icon name={name} size={size} color={color} />
+    </Animated.View>
+  );
+}
+
+/**
+ * Zero-height-shift 2px indeterminate sliding progress bar overlaid on a container edge.
+ */
+export function IndeterminateProgressBar({
+  color,
+  visible,
+  position = "top",
+  height = 2,
+}: {
+  color: string;
+  visible: boolean;
+  position?: "top" | "bottom";
+  height?: number;
+}) {
+  const [trackWidth, setTrackWidth] = useState(0);
+  const progress = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    if (!visible || trackWidth <= 0) return;
+    progress.setValue(0);
+    const loop = Animated.loop(
+      Animated.timing(progress, {
+        toValue: 1,
+        duration: 1150,
+        easing: Easing.inOut(Easing.ease),
+        useNativeDriver: Platform.OS !== "web",
+      }),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [progress, trackWidth, visible]);
+
+  if (!visible) return null;
+
+  const barWidth = trackWidth > 0 ? Math.max(44, Math.round(trackWidth * 0.38)) : 0;
+  const translateX = progress.interpolate({
+    inputRange: [0, 1],
+    outputRange: [-barWidth, trackWidth],
+  });
+
+  const barFill: ViewStyle =
+    Platform.OS === "web"
+      ? ({
+          backgroundImage: `linear-gradient(90deg, ${withAlpha(color, 0)} 0%, ${withAlpha(color, 0.9)} 45%, ${color} 65%, ${withAlpha(color, 0)} 100%)`,
+        } as ViewStyle)
+      : { backgroundColor: color };
+
+  return (
+    <View
+      pointerEvents="none"
+      onLayout={(event) => {
+        const next = Math.round(event.nativeEvent.layout.width);
+        if (next > 0 && next !== trackWidth) setTrackWidth(next);
+      }}
+      style={{
+        position: "absolute",
+        left: 0,
+        right: 0,
+        [position]: 0,
+        height,
+        backgroundColor: withAlpha(color, 0.16),
+        overflow: "hidden",
+        zIndex: 2,
+      }}
+    >
+      {barWidth > 0 && (
+        <Animated.View
+          style={[
+            {
+              width: barWidth,
+              height,
+              borderRadius: height,
+              transform: [{ translateX }],
+            },
+            barFill,
+          ]}
+        />
+      )}
+    </View>
+  );
+}
 
 export function GitButton({
   colors,
@@ -10,6 +138,7 @@ export function GitButton({
   icon,
   selected,
   disabled,
+  loading,
   compact,
   subtle,
   onPress,
@@ -20,20 +149,23 @@ export function GitButton({
   icon?: string;
   selected?: boolean;
   disabled?: boolean;
+  loading?: boolean;
   compact?: boolean;
   subtle?: boolean;
   onPress: () => void;
 }) {
+  const isDisabled = Boolean(disabled || loading);
   const tint = selected ? colors.accentForeground : colors.foreground;
+  const iconSize = compact ? 13 : 14;
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel ?? label}
-      accessibilityState={{ selected, disabled }}
-      disabled={disabled}
+      accessibilityState={{ selected, disabled: isDisabled, busy: loading }}
+      disabled={isDisabled}
       onPress={onPress}
       style={(state) => {
-        const hovered = "hovered" in state && Boolean(state.hovered);
+        const hovered = !isDisabled && "hovered" in state && Boolean(state.hovered);
         return {
           flexDirection: "row",
           alignItems: "center",
@@ -43,20 +175,34 @@ export function GitButton({
           paddingVertical: compact ? 4 : 5,
           maxWidth: "100%",
           borderRadius: 5,
-          borderWidth: subtle && !selected ? 0 : 1,
-          borderColor: selected ? colors.accent : hovered ? colors.border : subtle ? "transparent" : colors.border,
-          opacity: disabled ? 0.42 : 1,
+          borderWidth: subtle && !selected && !loading ? 0 : 1,
+          borderColor: selected
+            ? colors.accent
+            : loading
+              ? withAlpha(colors.accent, 0.55)
+              : hovered
+                ? colors.border
+                : subtle
+                  ? "transparent"
+                  : colors.border,
+          opacity: loading ? 0.95 : disabled ? 0.42 : 1,
           backgroundColor: selected
             ? colors.accent
-            : hovered
-              ? colors.surface2
-              : subtle
-                ? "transparent"
-                : colors.surface1,
+            : loading
+              ? withAlpha(colors.accent, 0.14)
+              : hovered
+                ? colors.surface2
+                : subtle
+                  ? "transparent"
+                  : colors.surface1,
         };
       }}
     >
-      {icon && <Icon name={icon} size={compact ? 13 : 14} color={tint} />}
+      {loading ? (
+        <SpinningIcon size={iconSize} color={selected ? colors.accentForeground : colors.accent} />
+      ) : icon ? (
+        <Icon name={icon} size={iconSize} color={tint} />
+      ) : null}
       {label ? (
         <Text numberOfLines={1} style={{ color: tint, flexShrink: 1, fontSize: 12, fontWeight: selected ? "600" : "400" }}>
           {label}

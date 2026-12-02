@@ -3,8 +3,12 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { z } from "zod";
+import { actionModelSettings } from "../shared/git-actions.ts";
 import { runGitAction } from "./git-actions.ts";
-import type { GenerateText } from "./git-ai.ts";
+import {
+  actionModelControls, actionModels, textGenerator, type GenerateText, type GitPaseo,
+} from "./git-ai.ts";
 import { actionPatch, readIndex } from "./git-index.ts";
 import { activeMerge, inspectSync } from "./git-sync.ts";
 import { git } from "./git.ts";
@@ -274,4 +278,146 @@ test("supports batch staging, directory staging, cleanup analysis, and .gitignor
   // unstage-all
   await run({ kind: "unstage-all", revision: afterCleanup.revision });
   assert.equal((await readIndex(cwd)).files.some((file) => file.staged), false);
+});
+
+test("exposes thinking options, speed controls, migrates v1 settings, and forwards run options", async (context) => {
+  const { cwd } = await fixture(context);
+  await writeFile(join(cwd, "note.txt"), "hello\n");
+  await git(cwd, ["add", "--", "note.txt"]);
+  const index = await readIndex(cwd);
+
+  // Settings v1 -> v2 migration preserves previously stored host model IDs
+  const migrated = await actionModelSettings.migrate?.({ hosts: { hostA: "codex/gpt-6-luna" } }, 1);
+  assert.deepEqual(actionModelSettings.schema.parse(migrated), {
+    hosts: { hostA: { model: "codex/gpt-6-luna" } },
+  });
+
+  // runGitAction forwards thinkingOptionId and speed into GenerateText
+  let receivedOptions: unknown;
+  await runGitAction(
+    cwd,
+    {
+      kind: "message",
+      revision: index.revision,
+      model: "codex/gpt-6-luna",
+      thinkingOptionId: "low",
+      speed: { key: "service_tier", value: "priority" },
+    },
+    async (_model, _instruction, _data, schema, options) => {
+      receivedOptions = options;
+      return schema.parse({ message: "feat: 添加示例文件" });
+    },
+  );
+  assert.deepEqual(receivedOptions, {
+    thinkingOptionId: "low",
+    speed: { key: "service_tier", value: "priority" },
+  });
+
+  // actionModels, actionModelControls, and textGenerator integration with mock Paseo
+  const createdConfigs: Record<string, unknown>[] = [];
+  const mockPaseo = {
+    providers: {
+      waitForReady: async () => ({
+        entries: [
+          {
+            provider: "codex",
+            status: "ready",
+            models: [
+              {
+                id: "gpt-6-luna",
+                label: "GPT-6-Luna",
+                thinkingOptions: [
+                  { id: "low", label: "Low" },
+                  { id: "high", label: "High", isDefault: true },
+                ],
+                defaultThinkingOptionId: "high",
+              },
+            ],
+          },
+          {
+            provider: "claude",
+            status: "ready",
+            models: [
+              {
+                id: "claude-opus",
+                label: "Claude Opus",
+                thinkingOptions: [{ id: "medium", label: "Medium" }],
+              },
+            ],
+          },
+        ],
+      }),
+      listControls: async ({ provider }: { provider: string }) => {
+        if (provider === "codex/gpt-6-luna") {
+          return {
+            controls: [
+              {
+                type: "select",
+                key: "service_tier",
+                label: "Speed",
+                defaultValue: "default",
+                choices: [
+                  { value: "default", label: "Normal" },
+                  { value: "flex", label: "Flex" },
+                  { value: "priority", label: "Fast" },
+                ],
+              },
+              { type: "toggle", key: "plan_mode", label: "Plan", defaultValue: false },
+            ],
+            options: { service_tier: "default", plan_mode: false },
+          };
+        }
+        if (provider === "claude/claude-opus") {
+          return {
+            controls: [{ type: "toggle", key: "fast_mode", label: "Fast", defaultValue: false }],
+            options: { fast_mode: true },
+          };
+        }
+        return { controls: [], options: {} };
+      },
+    },
+    agents: {
+      create: async (request: { config: Record<string, unknown> }) => {
+        createdConfigs.push(request.config);
+        return {
+          waitForFinish: async () => ({ status: "idle", lastMessage: JSON.stringify({ message: "ok" }) }),
+          archive: async () => ({ archivedAt: new Date().toISOString() }),
+        };
+      },
+    },
+  } as unknown as GitPaseo;
+
+  const models = await actionModels(mockPaseo, cwd);
+  assert.equal(models[0].defaultThinkingOptionId, "high");
+  assert.deepEqual(models[0].thinkingOptions.map((o) => o.id), ["low", "high"]);
+
+  const codexControls = await actionModelControls(mockPaseo, cwd, "codex/gpt-6-luna");
+  assert.equal(codexControls.speedControl?.type, "select");
+  assert.deepEqual(codexControls.defaultSpeed, { key: "service_tier", value: "default" });
+
+  const claudeControls = await actionModelControls(mockPaseo, cwd, "claude/claude-opus");
+  assert.equal(claudeControls.speedControl?.type, "toggle");
+  assert.deepEqual(claudeControls.defaultSpeed, { key: "fast_mode", value: true });
+
+  const generate = textGenerator(mockPaseo, cwd);
+  const schema = z.object({ message: z.string() });
+  await generate("codex/gpt-6-luna", "test", "{}", schema, {
+    thinkingOptionId: "low",
+    speed: { key: "service_tier", value: "priority" },
+  });
+  assert.equal(createdConfigs[0].thinkingOptionId, "low");
+  assert.deepEqual(createdConfigs[0].options, {
+    sandbox_mode: "read-only",
+    approval_policy: "never",
+    web_search: "disabled",
+    service_tier: "priority",
+  });
+
+  // Unsupported thinkingOptionId and incompatible speed key are dropped safely
+  await generate("claude/claude-opus", "test", "{}", schema, {
+    thinkingOptionId: "ultra",
+    speed: { key: "service_tier", value: "priority" },
+  });
+  assert.equal("thinkingOptionId" in createdConfigs[1], false);
+  assert.equal("options" in createdConfigs[1], false);
 });

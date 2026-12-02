@@ -245,7 +245,8 @@ export function CleanupModal({
                   colors={colors}
                   icon="Check"
                   selected={plan.unstagePaths.length > 0 || plan.ignorePatterns.length > 0}
-                  label={applyLabel}
+                  loading={busy}
+                  label={busy ? "应用中…" : applyLabel}
                   disabled={busy || (!plan.unstagePaths.length && !plan.ignorePatterns.length)}
                   onPress={() => onApply(plan)}
                 />

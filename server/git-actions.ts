@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  gitActionModels, gitActionPatch, gitActionsState, workspaceGitAction, workspaceGitActionResult,
-  type ActionResult, type GitAction,
+  gitActionModelControls, gitActionModels, gitActionPatch, gitActionsState, workspaceGitAction, workspaceGitActionResult,
+  type ActionResult, type GitAction, type SpeedOption,
 } from "../shared/git-actions.ts";
-import { actionModels, analyzeCleanup, draftCommitMessage, resolveMergeFiles, textGenerator, type GenerateText } from "./git-ai.ts";
+import {
+  actionModelControls, actionModels, analyzeCleanup, draftCommitMessage, resolveMergeFiles, textGenerator,
+  type GenerateText, type ModelRunOptions,
+} from "./git-ai.ts";
 import { actionPatch, applyCleanup, changeStage, changeStagePaths, commitIndex, readIndex, stageAll, unstageAll } from "./git-index.ts";
 import { activeMerge, executeSync, finishMerge, inspectSync, startMerge, syncTargets } from "./git-sync.ts";
 import { workspaceCheckout } from "./git.ts";
@@ -19,6 +22,14 @@ export async function runExclusiveGit<Result>(cwd: string, run: () => Promise<Re
   } finally {
     busyCheckouts.delete(cwd);
   }
+}
+
+function modelRunOptions(action: { thinkingOptionId?: string; speed?: SpeedOption }): ModelRunOptions | undefined {
+  if (!action.thinkingOptionId && !action.speed) return undefined;
+  return {
+    ...(action.thinkingOptionId ? { thinkingOptionId: action.thinkingOptionId } : {}),
+    ...(action.speed ? { speed: action.speed } : {}),
+  };
 }
 
 export async function runGitAction(cwd: string, action: GitAction, generate: GenerateText): Promise<ActionResult> {
@@ -38,23 +49,23 @@ export async function runGitAction(cwd: string, action: GitAction, generate: Gen
       await unstageAll(cwd, action.revision);
       return {};
     case "analyze-cleanup":
-      return analyzeCleanup(cwd, action.revision, action.model, generate);
+      return analyzeCleanup(cwd, action.revision, action.model, generate, modelRunOptions(action));
     case "apply-cleanup":
       return applyCleanup(cwd, action.revision, action.unstagePaths, action.ignorePatterns);
     case "commit":
       await commitIndex(cwd, action.revision, action.message);
       return { notice: "已提交暂存的改动。" };
     case "message":
-      return draftCommitMessage(cwd, action.revision, action.model, generate);
+      return draftCommitMessage(cwd, action.revision, action.model, generate, modelRunOptions(action));
     case "inspect":
       return { plan: await inspectSync(cwd, action.operation, action.remote) };
     case "sync":
       return executeSync(cwd, action.plan);
     case "merge":
       await startMerge(cwd, action.plan);
-      return resolveMergeFiles(cwd, action.model, generate);
+      return resolveMergeFiles(cwd, action.model, generate, modelRunOptions(action));
     case "resolve":
-      return resolveMergeFiles(cwd, action.model, generate);
+      return resolveMergeFiles(cwd, action.model, generate, modelRunOptions(action));
     case "finish":
     case "abort":
       return finishMerge(cwd, action.revision, action.kind === "finish");
@@ -78,6 +89,8 @@ export function registerGitActions(server: PluginServerContext) {
     actionPatch((await workspaceCheckout(paseo, workspaceId)).cwd, path, kind));
   server.handle(gitActionModels, async ({ workspaceId }, { paseo }) =>
     actionModels(paseo, (await workspaceCheckout(paseo, workspaceId)).cwd));
+  server.handle(gitActionModelControls, async ({ workspaceId, model }, { paseo }) =>
+    actionModelControls(paseo, (await workspaceCheckout(paseo, workspaceId)).cwd, model));
   server.handle(workspaceGitAction, async ({ workspaceId, action }, { paseo }) => {
     const { cwd } = await workspaceCheckout(paseo, workspaceId);
     const id = randomUUID();
