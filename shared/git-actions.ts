@@ -9,6 +9,33 @@ const filePath = z.string().min(1).max(4096).refine((path) =>
 const modelId = z.string().min(1).max(512);
 const revision = z.string().regex(/^[a-f0-9]{64}$/);
 const syncKind = z.enum(["pull", "push"]);
+export const ignorePatternSchema = z.string().trim().min(1).max(512).refine((value) =>
+  !value.includes("\0") && !value.includes("\n") && !value.includes("\r") &&
+  !value.startsWith("#") && !value.startsWith("!") &&
+  !/^(?:\*{1,2}|\/\*+|\.{1,2}|\/?\.git(?:\/|ignore)?)$/.test(value));
+
+export const cleanupActionSchema = z.enum(["unstage", "gitignore"]);
+export const cleanupCategorySchema = z.enum(["secret", "artifact", "temp", "local", "unrelated"]);
+export const cleanupConfidenceSchema = z.enum(["high", "medium"]);
+
+export const cleanupSuggestionSchema = z.object({
+  path: filePath,
+  pattern: ignorePatternSchema.optional(),
+  category: cleanupCategorySchema,
+  confidence: cleanupConfidenceSchema,
+  reason: z.string().min(1).max(200),
+  suggestedAction: cleanupActionSchema,
+  source: z.enum(["rule", "ai"]),
+  staged: z.boolean(),
+  untracked: z.boolean(),
+});
+export type CleanupSuggestion = z.infer<typeof cleanupSuggestionSchema>;
+
+export const cleanupReportSchema = z.object({
+  summary: z.string(),
+  suggestions: z.array(cleanupSuggestionSchema),
+});
+export type CleanupReport = z.infer<typeof cleanupReportSchema>;
 
 export const syncPlanSchema = z.object({
   kind: syncKind,
@@ -66,6 +93,17 @@ export const gitActionModels = defineRpc({
 export const gitActionSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("stage"), path: filePath, revision }),
   z.object({ kind: z.literal("unstage"), path: filePath, revision }),
+  z.object({ kind: z.literal("stage-paths"), paths: z.array(filePath).min(1).max(2000), revision }),
+  z.object({ kind: z.literal("unstage-paths"), paths: z.array(filePath).min(1).max(2000), revision }),
+  z.object({ kind: z.literal("stage-all"), revision }),
+  z.object({ kind: z.literal("unstage-all"), revision }),
+  z.object({ kind: z.literal("analyze-cleanup"), revision, model: modelId }),
+  z.object({
+    kind: z.literal("apply-cleanup"),
+    revision,
+    unstagePaths: z.array(filePath).max(2000),
+    ignorePatterns: z.array(ignorePatternSchema).max(500),
+  }),
   z.object({ kind: z.literal("commit"), revision, message: z.string().trim().min(1).max(8000) }),
   z.object({ kind: z.literal("message"), revision, model: modelId }),
   z.object({ kind: z.literal("inspect"), operation: syncKind, remote: z.string().optional() }),
@@ -81,6 +119,7 @@ const actionResult = z.object({
   message: z.string().optional(),
   plan: syncPlanSchema.optional(),
   notice: z.string().optional(),
+  cleanup: cleanupReportSchema.optional(),
 });
 export type ActionResult = z.infer<typeof actionResult>;
 

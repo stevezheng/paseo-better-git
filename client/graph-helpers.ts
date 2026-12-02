@@ -162,30 +162,30 @@ export function formatFullDate(isoString: string): string {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
 }
 
-export type FileTreeDirNode = {
+export type FileTreeDirNode<T extends { path: string } = ChangedFile> = {
   type: "dir";
   name: string;
   path: string;
-  children: FileTreeNode[];
+  children: FileTreeNode<T>[];
   fileCount: number;
 };
 
-export type FileTreeFileNode = {
+export type FileTreeFileNode<T extends { path: string } = ChangedFile> = {
   type: "file";
   name: string;
   path: string;
-  file: ChangedFile;
+  file: T;
 };
 
-export type FileTreeNode = FileTreeDirNode | FileTreeFileNode;
+export type FileTreeNode<T extends { path: string } = ChangedFile> = FileTreeDirNode<T> | FileTreeFileNode<T>;
 
 /** Builds a VS Code-style compacted collapsible directory tree from a flat file list. */
-export function buildFileTree(files: readonly ChangedFile[]): FileTreeNode[] {
+export function buildFileTree<T extends { path: string } = ChangedFile>(files: readonly T[]): FileTreeNode<T>[] {
   type MutableDir = {
     name: string;
     path: string;
     dirs: Map<string, MutableDir>;
-    files: FileTreeFileNode[];
+    files: FileTreeFileNode<T>[];
   };
   const root: MutableDir = { name: "", path: "", dirs: new Map(), files: [] };
 
@@ -210,8 +210,8 @@ export function buildFileTree(files: readonly ChangedFile[]): FileTreeNode[] {
     });
   }
 
-  function finalize(dir: MutableDir): FileTreeNode[] {
-    const dirNodes: FileTreeDirNode[] = [];
+  function finalize(dir: MutableDir): FileTreeNode<T>[] {
+    const dirNodes: FileTreeDirNode<T>[] = [];
     for (const child of dir.dirs.values()) {
       let compact = child;
       let compactName = child.name;
@@ -241,17 +241,32 @@ export function buildFileTree(files: readonly ChangedFile[]): FileTreeNode[] {
   return finalize(root);
 }
 
-export type FlatTreeRow = {
-  node: FileTreeNode;
+export function collectTreeFilePaths<T extends { path: string }>(node: FileTreeNode<T>): string[] {
+  if (node.type === "file") return [node.path];
+  return node.children.flatMap((child) => collectTreeFilePaths(child));
+}
+
+export function collectTreeDirPaths<T extends { path: string }>(nodes: readonly FileTreeNode<T>[]): string[] {
+  const dirs: string[] = [];
+  for (const node of nodes) {
+    if (node.type === "dir") {
+      dirs.push(node.path, ...collectTreeDirPaths(node.children));
+    }
+  }
+  return dirs;
+}
+
+export type FlatTreeRow<T extends { path: string } = ChangedFile> = {
+  node: FileTreeNode<T>;
   depth: number;
 };
 
-export function flattenFileTree(
-  nodes: readonly FileTreeNode[],
+export function flattenFileTree<T extends { path: string } = ChangedFile>(
+  nodes: readonly FileTreeNode<T>[],
   collapsedDirs: ReadonlySet<string>,
   depth = 0,
-): FlatTreeRow[] {
-  const result: FlatTreeRow[] = [];
+): FlatTreeRow<T>[] {
+  const result: FlatTreeRow<T>[] = [];
   for (const node of nodes) {
     result.push({ node, depth });
     if (node.type === "dir" && !collapsedDirs.has(node.path)) {

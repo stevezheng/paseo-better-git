@@ -3,8 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import {
+  cleanupActionSchema, cleanupCategorySchema, cleanupConfidenceSchema, ignorePatternSchema,
+  type CleanupReport, type CleanupSuggestion,
+} from "../shared/git-actions.ts";
 import { git, gitPreview } from "./git.ts";
-import { checkoutFile, readIndex, requireRevision } from "./git-index.ts";
+import { checkoutFile, optionalFile, readCheckoutPreview, readIndex, requireRevision } from "./git-index.ts";
 import { activeMerge } from "./git-sync.ts";
 
 export type GitPaseo = PluginHandlerContext["paseo"];
@@ -178,4 +182,266 @@ export async function resolveMergeFiles(cwd: string, model: string, generate: Ge
     return { notice: `Git 检查发现问题，请先修正。\n${error instanceof Error ? error.message : String(error)}` };
   }
   return { notice: `已处理 ${writes.length} 个文件，Git 检查通过。请查看合并差异。` };
+}
+
+const aiCleanupSchema = z.object({
+  summary: z.string().trim().min(1).max(300),
+  items: z.array(z.object({
+    path: z.string(),
+    pattern: z.string().optional(),
+    category: cleanupCategorySchema,
+    confidence: cleanupConfidenceSchema,
+    reason: z.string().trim().min(1).max(160),
+    suggestedAction: cleanupActionSchema,
+  })).max(200),
+});
+
+const artifactDirs = new Set([
+  "node_modules", "dist", "build", ".next", ".nuxt", ".turbo", ".cache", ".parcel-cache",
+  ".vite", "coverage", "playwright-report", "test-results", "__pycache__", ".pytest_cache",
+  ".mypy_cache", ".gradle", ".expo",
+]);
+const tempDirs = new Set([".scratch", "tmp", "temp"]);
+const osJunkFiles = new Set([".DS_Store", "Thumbs.db", "Desktop.ini"]);
+const secretFiles = new Set(["id_rsa", "id_ed25519", "credentials.json", ".netrc", ".pypirc"]);
+const categoryRank: Record<CleanupSuggestion["category"], number> = {
+  secret: 0, artifact: 1, temp: 2, local: 3, unrelated: 4,
+};
+
+function sanitizePattern(raw: string | undefined, fallbackPath: string): string {
+  const candidate = raw?.trim();
+  if (candidate && ignorePatternSchema.safeParse(candidate).success) return candidate;
+  return fallbackPath;
+}
+
+function findDirPrefix(parts: readonly string[], targets: ReadonlySet<string>): string | null {
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (targets.has(parts[i])) return `${parts.slice(0, i + 1).join("/")}/`;
+  }
+  return null;
+}
+
+type RuleMatch = {
+  category: CleanupSuggestion["category"];
+  confidence: CleanupSuggestion["confidence"];
+  reason: string;
+  pattern: string;
+};
+
+function matchCleanupRule(path: string, untracked: boolean, size?: number, binary?: boolean): RuleMatch | null {
+  const parts = path.split("/");
+  const base = parts[parts.length - 1] ?? path;
+  const lowerBase = base.toLowerCase();
+
+  if (/^\.env(?:\..+)?$/i.test(base) && !/^\.env\.(?:example|sample|template|dist|schema)$/i.test(base)) {
+    return { category: "secret", confidence: "high", reason: "本地环境变量文件", pattern: path };
+  }
+  if (/\.(?:pem|key|p12|pfx|jks)$/i.test(base) || secretFiles.has(lowerBase)) {
+    return { category: "secret", confidence: "high", reason: "疑似密钥或凭证文件", pattern: path };
+  }
+  if (osJunkFiles.has(base) || /\.(?:swp|swo)$|~$/.test(base)) {
+    return { category: "local", confidence: "high", reason: "系统或编辑器临时文件", pattern: osJunkFiles.has(base) ? base : path };
+  }
+  const ideaPrefix = findDirPrefix(parts, new Set([".idea"]));
+  if (ideaPrefix) {
+    return { category: "local", confidence: "high", reason: "本地 IDE 配置目录", pattern: ideaPrefix };
+  }
+  const artifactPrefix = findDirPrefix(parts, artifactDirs);
+  if (artifactPrefix) {
+    return { category: "artifact", confidence: "high", reason: "构建产物、缓存或测试输出", pattern: artifactPrefix };
+  }
+  if (/\.(?:log|tsbuildinfo|pyc|pyo|sqlite|sqlite3|db-wal|db-shm)$/i.test(base)) {
+    return { category: "artifact", confidence: "high", reason: "日志、构建缓存或本地数据库", pattern: path };
+  }
+  if (untracked) {
+    const tempPrefix = findDirPrefix(parts, tempDirs);
+    if (tempPrefix) {
+      return { category: "temp", confidence: "high", reason: "临时或草稿目录", pattern: tempPrefix };
+    }
+    if (/\.(?:tmp|temp|bak|orig)$/i.test(base)) {
+      return { category: "temp", confidence: "high", reason: "临时或备份文件", pattern: path };
+    }
+    if (/\.local(?:\.[^.]+)?$/i.test(base)) {
+      return { category: "local", confidence: "high", reason: "本地覆写文件", pattern: path };
+    }
+    if (/\.(?:zip|tar\.gz|tgz|rar|7z|dmg|apk|ipa)$/i.test(base) || (Boolean(binary) && (size ?? 0) > 1_048_576)) {
+      return { category: "artifact", confidence: "medium", reason: "归档或较大二进制文件", pattern: path };
+    }
+  }
+  return null;
+}
+
+function parseNumstat(output: string) {
+  const stats = new Map<string, { added: number; deleted: number; binary: boolean }>();
+  const tokens = output.split("\0");
+  for (let i = 0; i < tokens.length; i++) {
+    const record = tokens[i];
+    if (!record) continue;
+    const firstTab = record.indexOf("\t");
+    const secondTab = firstTab >= 0 ? record.indexOf("\t", firstTab + 1) : -1;
+    if (firstTab < 0 || secondTab < 0) continue;
+    const addedRaw = record.slice(0, firstTab);
+    const deletedRaw = record.slice(firstTab + 1, secondTab);
+    const path = record.slice(secondTab + 1);
+    if (!path) continue;
+    const binary = addedRaw === "-" || deletedRaw === "-";
+    const added = binary ? 0 : Number.parseInt(addedRaw, 10) || 0;
+    const deleted = binary ? 0 : Number.parseInt(deletedRaw, 10) || 0;
+    const prev = stats.get(path);
+    stats.set(path, {
+      added: (prev?.added ?? 0) + added,
+      deleted: (prev?.deleted ?? 0) + deleted,
+      binary: Boolean(prev?.binary || binary),
+    });
+  }
+  return stats;
+}
+
+export async function analyzeCleanup(
+  cwd: string,
+  revision: string,
+  model: string,
+  generate: GenerateText,
+): Promise<{ cleanup: CleanupReport }> {
+  const index = await readIndex(cwd);
+  requireRevision(index.revision, revision);
+  if (!index.files.length) {
+    return { cleanup: { summary: "当前工作区没有未提交改动。", suggestions: [] } };
+  }
+
+  const [unstagedStatOut, stagedStatOut, gitignoreRaw] = await Promise.all([
+    git(cwd, ["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff"]).catch(() => ""),
+    git(cwd, ["diff", "--cached", "--numstat", "-z", "--no-renames", "--no-ext-diff"]).catch(() => ""),
+    optionalFile(join(cwd, ".gitignore")),
+  ]);
+  const numstats = parseNumstat(`${unstagedStatOut}\0${stagedStatOut}`);
+
+  const ruleSuggestions: CleanupSuggestion[] = [];
+  const flaggedPaths = new Set<string>();
+  const remainingSummaries: {
+    path: string;
+    status: string;
+    staged: boolean;
+    untracked: boolean;
+    added?: number;
+    deleted?: number;
+    size?: number;
+    binary?: boolean;
+    preview?: string;
+  }[] = [];
+
+  let inspectedUntracked = 0;
+  let previewBudget = 30;
+  for (const file of index.files) {
+    if (file.conflict) continue;
+    const staged = Boolean(file.staged);
+    const untracked = file.unstaged === "?" || file.staged === "A";
+    const stat = numstats.get(file.path);
+    let size: number | undefined;
+    let binary = stat?.binary;
+    let preview: string | undefined;
+
+    if (untracked && inspectedUntracked < 200) {
+      inspectedUntracked++;
+      const info = await checkoutFile(cwd, file.path);
+      if (info) {
+        size = info.size;
+        const sample = await readCheckoutPreview(cwd, file.path, 260, 260);
+        if (sample) {
+          binary = sample.binary;
+          if (!sample.binary && previewBudget > 0) {
+            preview = sample.text.replace(/\s+/g, " ").trim().slice(0, 220);
+          }
+        }
+      }
+    }
+
+    const rule = matchCleanupRule(file.path, untracked, size, binary);
+    if (rule) {
+      flaggedPaths.add(file.path);
+      ruleSuggestions.push({
+        path: file.path,
+        pattern: untracked ? sanitizePattern(rule.pattern, file.path) : undefined,
+        category: rule.category,
+        confidence: rule.confidence,
+        reason: rule.reason,
+        suggestedAction: untracked ? "gitignore" : "unstage",
+        source: "rule",
+        staged,
+        untracked,
+      });
+      continue;
+    }
+
+    if (preview) previewBudget--;
+    remainingSummaries.push({
+      path: file.path,
+      status: `${file.staged ?? " "}${file.unstaged ?? " "}`.trim(),
+      staged,
+      untracked,
+      ...(stat ? { added: stat.added, deleted: stat.deleted } : {}),
+      ...(size !== undefined ? { size } : {}),
+      ...(binary ? { binary: true } : {}),
+      ...(preview ? { preview } : {}),
+    });
+  }
+
+  let summary = "";
+  const aiSuggestions: CleanupSuggestion[] = [];
+  if (remainingSummaries.length > 0) {
+    const manifest = remainingSummaries.slice(0, 400);
+    const payload = JSON.stringify({
+      totalFiles: index.files.length,
+      truncatedFiles: Math.max(0, remainingSummaries.length - manifest.length),
+      gitignore: gitignoreRaw ? gitignoreRaw.slice(0, 4000) : "",
+      alreadyFlagged: [...flaggedPaths].slice(0, 120),
+      files: manifest,
+    });
+    const instruction = [
+      "Inspect the uncommitted Git file manifest and identify files that probably should NOT be committed.",
+      "Look for: temporary/debug scripts, scratch notes/reports, generated build/test/screenshot artifacts missing from .gitignore, local machine configs, or stray unrelated files.",
+      "Do NOT flag normal source code, tests, docs, or configs that belong to regular development work. When unsure, omit the file.",
+      "Only return paths that exist verbatim in `files`.",
+      "Set suggestedAction to `gitignore` only for untracked files (`untracked: true`) that should be ignored going forward (optionally suggesting a clean directory/file `pattern` like `.scratch/` or `debug.mjs`); otherwise set `unstage`.",
+      "Write `summary` and every `reason` in concise Simplified Chinese.",
+      'Return {"summary":"…","items":[{"path":"…","pattern":"optional","category":"secret|artifact|temp|local|unrelated","confidence":"high|medium","reason":"…","suggestedAction":"unstage|gitignore"}]}.',
+    ].join(" ");
+    const response = await generate(model, instruction, payload.slice(0, maxPromptChars), aiCleanupSchema);
+    summary = response.summary;
+    const byPath = new Map(index.files.map((file) => [file.path, file]));
+    const seen = new Set(flaggedPaths);
+    for (const item of response.items) {
+      const file = byPath.get(item.path);
+      if (!file || file.conflict || seen.has(item.path)) continue;
+      seen.add(item.path);
+      const staged = Boolean(file.staged);
+      const untracked = file.unstaged === "?" || file.staged === "A";
+      const suggestedAction = untracked ? item.suggestedAction : "unstage";
+      aiSuggestions.push({
+        path: item.path,
+        pattern: suggestedAction === "gitignore" ? sanitizePattern(item.pattern, item.path) : undefined,
+        category: item.category,
+        confidence: item.confidence,
+        reason: item.reason,
+        suggestedAction,
+        source: "ai",
+        staged,
+        untracked,
+      });
+    }
+  }
+
+  const suggestions = [...ruleSuggestions, ...aiSuggestions].sort((a, b) => {
+    if (a.confidence !== b.confidence) return a.confidence === "high" ? -1 : 1;
+    if (a.category !== b.category) return categoryRank[a.category] - categoryRank[b.category];
+    return a.path.localeCompare(b.path);
+  });
+
+  if (!summary) {
+    summary = suggestions.length
+      ? `规则检测发现 ${suggestions.length} 个可能不需要提交的文件。`
+      : "未发现明显不需要提交的文件。";
+  }
+
+  return { cleanup: { summary, suggestions } };
 }

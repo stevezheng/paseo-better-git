@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -153,4 +153,125 @@ test("previews first push, fast-forwards, and requires review before pushing a r
   assert.equal((await git(cwd, ["show", "-s", "--format=%P"])).trim(), `${ours} ${theirs}`);
   assert.equal((await git(remote, ["rev-parse", "main"])).trim(), (await readIndex(cwd)).head);
   assert.equal(await activeMerge(cwd), null);
+});
+
+test("supports batch staging, directory staging, cleanup analysis, and .gitignore application", async (context) => {
+  const { cwd } = await fixture(context);
+  const run = (action: Parameters<typeof runGitAction>[1], model: GenerateText = noModel) => runGitAction(cwd, action, model);
+
+  await mkdir(join(cwd, "src"), { recursive: true });
+  await writeFile(join(cwd, ".gitignore"), "existing-ignore.log");
+  await writeFile(join(cwd, "src/app.ts"), "export const v = 1;\n");
+  await git(cwd, ["add", "--all"]);
+  await git(cwd, ["commit", "-m", "initial"]);
+
+  await mkdir(join(cwd, "dist"), { recursive: true });
+  await mkdir(join(cwd, ".scratch"), { recursive: true });
+  await writeFile(join(cwd, "src/app.ts"), "export const v = 2;\n");
+  await writeFile(join(cwd, "src/feature.ts"), "export const f = true;\n");
+  await writeFile(join(cwd, ".env.local"), "SECRET=123\n");
+  await writeFile(join(cwd, "dist/bundle.js"), "console.log(1);\n");
+  await writeFile(join(cwd, ".scratch/note.md"), "temp note\n");
+  await writeFile(join(cwd, "debug-check.mjs"), "console.log('debug');\n");
+
+  // stage-paths (directory/subset)
+  await run({ kind: "stage-paths", paths: ["src/app.ts", "src/feature.ts"], revision: (await readIndex(cwd)).revision });
+  let current = await readIndex(cwd);
+  assert.deepEqual(
+    current.files.filter((file) => file.staged).map((file) => file.path).sort(),
+    ["src/app.ts", "src/feature.ts"],
+  );
+
+  // stage-all
+  await run({ kind: "stage-all", revision: current.revision });
+  current = await readIndex(cwd);
+  assert.equal(current.files.every((file) => Boolean(file.staged)), true);
+
+  // analyze-cleanup: rules catch .env.local, dist/bundle.js, .scratch/note.md; AI catches debug-check.mjs & src/app.ts (tracked)
+  const analysis = await run(
+    { kind: "analyze-cleanup", model: "test/model", revision: current.revision },
+    async (_model, _instruction, data, schema) => {
+      const payload = JSON.parse(data);
+      assert.ok(payload.alreadyFlagged.includes(".env.local"));
+      assert.ok(payload.alreadyFlagged.includes("dist/bundle.js"));
+      assert.ok(payload.alreadyFlagged.includes(".scratch/note.md"));
+      assert.ok(payload.files.some((entry: { path: string }) => entry.path === "debug-check.mjs"));
+      return schema.parse({
+        summary: "发现本地密钥、构建产物和临时调试脚本。",
+        items: [
+          {
+            path: "debug-check.mjs",
+            pattern: "debug-check.mjs",
+            category: "temp",
+            confidence: "high",
+            reason: "根目录临时调试脚本",
+            suggestedAction: "gitignore",
+          },
+          {
+            // Tracked file: server must downgrade gitignore to unstage and strip pattern
+            path: "src/app.ts",
+            pattern: "src/app.ts",
+            category: "unrelated",
+            confidence: "medium",
+            reason: "疑似无关改动",
+            suggestedAction: "gitignore",
+          },
+          {
+            // Hallucinated path: server must drop it
+            path: "does-not-exist.txt",
+            category: "temp",
+            confidence: "high",
+            reason: "不存在",
+            suggestedAction: "unstage",
+          },
+        ],
+      });
+    },
+  );
+
+  const suggestions = analysis.cleanup!.suggestions;
+  assert.equal(suggestions.some((item) => item.path === "does-not-exist.txt"), false);
+  const envItem = suggestions.find((item) => item.path === ".env.local");
+  assert.equal(envItem?.source, "rule");
+  assert.equal(envItem?.suggestedAction, "gitignore");
+  const distItem = suggestions.find((item) => item.path === "dist/bundle.js");
+  assert.equal(distItem?.pattern, "dist/");
+  const debugItem = suggestions.find((item) => item.path === "debug-check.mjs");
+  assert.equal(debugItem?.source, "ai");
+  assert.equal(debugItem?.suggestedAction, "gitignore");
+  const trackedItem = suggestions.find((item) => item.path === "src/app.ts");
+  assert.equal(trackedItem?.untracked, false);
+  assert.equal(trackedItem?.suggestedAction, "unstage");
+  assert.equal(trackedItem?.pattern, undefined);
+
+  // apply-cleanup: unstage + append deduplicated patterns to .gitignore
+  const applied = await run({
+    kind: "apply-cleanup",
+    revision: current.revision,
+    unstagePaths: [".env.local", "dist/bundle.js", ".scratch/note.md", "debug-check.mjs", "src/app.ts"],
+    ignorePatterns: ["existing-ignore.log", ".env.local", "dist/", ".scratch/", "debug-check.mjs"],
+  });
+  assert.match(applied.notice!, /已取消暂存 5 个文件/);
+  assert.match(applied.notice!, /已写入 4 条规则到 \.gitignore/);
+
+  const gitignoreText = await readFile(join(cwd, ".gitignore"), "utf8");
+  assert.equal(
+    gitignoreText,
+    "existing-ignore.log\n.env.local\ndist/\n.scratch/\ndebug-check.mjs\n",
+  );
+  // Files remain safely on disk while ignored by git status
+  assert.equal(await readFile(join(cwd, ".env.local"), "utf8"), "SECRET=123\n");
+  const afterCleanup = await readIndex(cwd);
+  assert.equal(afterCleanup.files.some((file) => file.path === ".env.local"), false);
+  assert.equal(afterCleanup.files.some((file) => file.path === "dist/bundle.js"), false);
+  assert.equal(afterCleanup.files.some((file) => file.path === "debug-check.mjs"), false);
+  assert.deepEqual(
+    afterCleanup.files.filter((file) => file.staged).map((file) => file.path),
+    ["src/feature.ts"],
+  );
+  assert.equal(afterCleanup.files.find((file) => file.path === "src/app.ts")?.unstaged, "M");
+
+  // unstage-all
+  await run({ kind: "unstage-all", revision: afterCleanup.revision });
+  assert.equal((await readIndex(cwd)).files.some((file) => file.staged), false);
 });

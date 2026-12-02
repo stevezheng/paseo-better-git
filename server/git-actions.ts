@@ -4,8 +4,8 @@ import {
   gitActionModels, gitActionPatch, gitActionsState, workspaceGitAction, workspaceGitActionResult,
   type ActionResult, type GitAction,
 } from "../shared/git-actions.ts";
-import { actionModels, draftCommitMessage, resolveMergeFiles, textGenerator, type GenerateText } from "./git-ai.ts";
-import { actionPatch, changeStage, commitIndex, readIndex } from "./git-index.ts";
+import { actionModels, analyzeCleanup, draftCommitMessage, resolveMergeFiles, textGenerator, type GenerateText } from "./git-ai.ts";
+import { actionPatch, applyCleanup, changeStage, changeStagePaths, commitIndex, readIndex, stageAll, unstageAll } from "./git-index.ts";
 import { activeMerge, executeSync, finishMerge, inspectSync, startMerge, syncTargets } from "./git-sync.ts";
 import { workspaceCheckout } from "./git.ts";
 
@@ -27,6 +27,20 @@ export async function runGitAction(cwd: string, action: GitAction, generate: Gen
     case "unstage":
       await changeStage(cwd, action.path, action.kind === "stage", action.revision);
       return {};
+    case "stage-paths":
+    case "unstage-paths":
+      await changeStagePaths(cwd, action.paths, action.kind === "stage-paths", action.revision);
+      return {};
+    case "stage-all":
+      await stageAll(cwd, action.revision);
+      return {};
+    case "unstage-all":
+      await unstageAll(cwd, action.revision);
+      return {};
+    case "analyze-cleanup":
+      return analyzeCleanup(cwd, action.revision, action.model, generate);
+    case "apply-cleanup":
+      return applyCleanup(cwd, action.revision, action.unstagePaths, action.ignorePatterns);
     case "commit":
       await commitIndex(cwd, action.revision, action.message);
       return { notice: "已提交暂存的改动。" };

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, readFile } from "node:fs/promises";
+import { lstat, open, readFile, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { git, gitPreview } from "./git.ts";
 
@@ -54,16 +54,92 @@ export function requireRevision(current: string, expected: string) {
   if (current !== expected) throw new Error("暂存区或当前分支已变化，请刷新后重新确认。");
 }
 
+const pathChunkSize = 200;
+
+async function runChunkedGit(cwd: string, args: string[], paths: readonly string[]) {
+  for (let i = 0; i < paths.length; i += pathChunkSize) {
+    await git(cwd, ["--literal-pathspecs", ...args, "--", ...paths.slice(i, i + pathChunkSize)]);
+  }
+}
+
 export async function changeStage(cwd: string, path: string, staged: boolean, expected: string) {
+  await changeStagePaths(cwd, [path], staged, expected);
+}
+
+export async function changeStagePaths(cwd: string, paths: readonly string[], staged: boolean, expected: string) {
   const index = await readIndex(cwd);
   requireRevision(index.revision, expected);
-  const file = index.files.find((candidate) => candidate.path === path);
-  if (!file || (staged ? !file.unstaged && !file.conflict : !file.staged)) {
-    throw new Error("文件状态已变化，请刷新后重试。");
-  }
+  const byPath = new Map(index.files.map((file) => [file.path, file]));
+  const targets = [...new Set(paths)].filter((path) => {
+    const file = byPath.get(path);
+    return Boolean(file && (staged ? file.unstaged || file.conflict : file.staged));
+  });
+  if (!targets.length) throw new Error("文件状态已变化，请刷新后重试。");
   if (!staged && index.busyGit) throw new Error("请完成或取消当前 Git 操作后再取消暂存。");
   const args = staged ? ["add"] : index.head ? ["restore", "--staged"] : ["rm", "--cached", "-f"];
-  await git(cwd, ["--literal-pathspecs", ...args, "--", path]);
+  await runChunkedGit(cwd, args, targets);
+}
+
+export async function stageAll(cwd: string, expected: string) {
+  const index = await readIndex(cwd);
+  requireRevision(index.revision, expected);
+  if (index.busyGit) throw new Error("请先完成或取消当前 Git 操作。");
+  const targets = index.files.filter((file) => !file.conflict && file.unstaged).map((file) => file.path);
+  if (!targets.length) return;
+  await runChunkedGit(cwd, ["add"], targets);
+}
+
+export async function unstageAll(cwd: string, expected: string) {
+  const index = await readIndex(cwd);
+  requireRevision(index.revision, expected);
+  if (index.busyGit) throw new Error("请完成或取消当前 Git 操作后再取消暂存。");
+  if (!index.files.some((file) => file.staged)) return;
+  const args = index.head ? ["restore", "--staged", "--", "."] : ["rm", "--cached", "-r", "-f", "--", "."];
+  await git(cwd, args);
+}
+
+export async function applyCleanup(
+  cwd: string,
+  expected: string,
+  unstagePaths: readonly string[],
+  ignorePatterns: readonly string[],
+) {
+  const index = await readIndex(cwd);
+  requireRevision(index.revision, expected);
+  const byPath = new Map(index.files.map((file) => [file.path, file]));
+  const stagedTargets = [...new Set(unstagePaths)].filter((path) => Boolean(byPath.get(path)?.staged));
+  const uniquePatterns = [...new Set(ignorePatterns.map((pattern) => pattern.trim()).filter(Boolean))];
+  if (stagedTargets.length && index.busyGit) throw new Error("请完成或取消当前 Git 操作后再取消暂存。");
+  if (!stagedTargets.length && !uniquePatterns.length) return { notice: "没有需要应用的清理项。" };
+
+  let addedPatterns = 0;
+  if (uniquePatterns.length) {
+    const ignoreFile = join(cwd, ".gitignore");
+    const info = await lstat(ignoreFile).catch((error) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (info && !info.isFile()) throw new Error(".gitignore 不是普通文件，无法写入。");
+    const existingText = info ? await readFile(ignoreFile, "utf8") : "";
+    const existingLines = new Set(existingText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean));
+    const fresh = uniquePatterns.filter((pattern) => !existingLines.has(pattern));
+    if (fresh.length) {
+      const prefix = existingText.length > 0 && !existingText.endsWith("\n") ? "\n" : "";
+      await writeFile(ignoreFile, `${existingText}${prefix}${fresh.join("\n")}\n`, "utf8");
+      addedPatterns = fresh.length;
+    }
+  }
+
+  if (stagedTargets.length) {
+    const args = index.head ? ["restore", "--staged"] : ["rm", "--cached", "-f"];
+    await runChunkedGit(cwd, args, stagedTargets);
+  }
+
+  const parts: string[] = [];
+  if (stagedTargets.length) parts.push(`已取消暂存 ${stagedTargets.length} 个文件`);
+  if (addedPatterns) parts.push(`已写入 ${addedPatterns} 条规则到 .gitignore`);
+  else if (uniquePatterns.length) parts.push("所选规则已存在于 .gitignore");
+  return { notice: `${parts.join("，")}。` };
 }
 
 export async function commitIndex(cwd: string, revision: string, message: string) {
