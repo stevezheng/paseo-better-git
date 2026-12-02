@@ -2,8 +2,8 @@ import type { PluginServerContribution, PluginServerContext } from "@getpaseo/pl
 import { workspaceBodyMatches, workspaceGraph, workspaceSnapshot } from "./shared/git.ts";
 import { readBodyMatches, readGraph, readSnapshot } from "./server/history.ts";
 import { workspaceCheckout } from "./server/git.ts";
-import { changeSummary, filePatch } from "./shared/diff.ts";
-import { readChanges, readPatch } from "./server/diff.ts";
+import { changeSummary, filePatch, workingChanges, workingPatch } from "./shared/diff.ts";
+import { readChanges, readPatch, readWorkingChanges, readWorkingPatch } from "./server/diff.ts";
 import { branchAction } from "./shared/branch-actions.ts";
 import { runBranchAction } from "./server/branch-actions.ts";
 import { registerGitActions, runExclusiveGit } from "./server/git-actions.ts";
@@ -30,6 +30,12 @@ export default function contribute(server: PluginServerContext): ReturnType<Plug
   );
   server.handle(filePatch, async ({ workspaceId, file, ...revisions }, { paseo }) =>
     readPatch((await workspaceCheckout(paseo, workspaceId)).cwd, revisions, file),
+  );
+  server.handle(workingChanges, async ({ workspaceId }, { paseo }) =>
+    readWorkingChanges((await workspaceCheckout(paseo, workspaceId)).cwd),
+  );
+  server.handle(workingPatch, async ({ workspaceId, file }, { paseo }) =>
+    readWorkingPatch((await workspaceCheckout(paseo, workspaceId)).cwd, file),
   );
   server.handle(branchAction, async ({ workspaceId, action }, { paseo }) => {
     const { cwd, isolated } = await workspaceCheckout(paseo, workspaceId);

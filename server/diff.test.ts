@@ -3,10 +3,10 @@ import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readChanges, readPatch } from "./diff.ts";
+import { readChanges, readPatch, readWorkingChanges, readWorkingPatch } from "./diff.ts";
 import { git } from "./git.ts";
 
-test("commit details and comparison preserve change types and reversal", async (context) => {
+test("commit details and comparison preserve change types, numstat, and reversal", async (context) => {
   const cwd = await mkdtemp(join(tmpdir(), "better-git-diff-"));
   context.after(() => rm(cwd, { recursive: true, force: true }));
   const run = (args: string[]) => git(cwd, args).then((value) => value.trim());
@@ -31,11 +31,16 @@ test("commit details and comparison preserve change types and reversal", async (
   const detail = await readChanges(cwd, { base: null, target });
   assert.equal(detail.message, "Changed files\n\nDetailed message.");
   assert.deepEqual(detail.parents, [base]);
-  assert.equal(detail.files.find(({ path }) => path === "new\nname.txt")?.previousPath, "old\tname.txt");
+  const renamed = detail.files.find(({ path }) => path === "new\nname.txt");
+  assert.equal(renamed?.previousPath, "old\tname.txt");
+  assert.equal(renamed?.additions, 0);
+  const edited = detail.files.find(({ path }) => path === "edit.txt");
+  assert.deepEqual([edited?.additions, edited?.deletions], [1, 1]);
   assert.deepEqual(detail.files.map(({ status }) => status[0]).sort(), ["A", "D", "M", "R"]);
   assert.deepEqual((await readChanges(cwd, { base, target })).files, detail.files);
   const added = detail.files.find(({ status }) => status === "A");
   assert.ok(added);
+  assert.deepEqual([added.additions, added.deletions], [1, 0]);
   const forward = await readPatch(cwd, { base, target }, added);
   assert.match(forward.text, /^\+added contents$/m);
   assert.doesNotMatch(forward.text, /old word|new word/);
@@ -43,4 +48,21 @@ test("commit details and comparison preserve change types and reversal", async (
   const deleted = reversed.files.find(({ path }) => path === added.path);
   assert.equal(deleted?.status, "D");
   assert.match((await readPatch(cwd, { base: target, target: base }, deleted!)).text, /^-added contents$/m);
+
+  // Working tree changes (modified + untracked)
+  await write("edit.txt", "working change\nsecond line");
+  await write("untracked-note.txt", "brand new file");
+  const working = await readWorkingChanges(cwd);
+  assert.equal(working.files.length, 2);
+  const workingMod = working.files.find(({ path }) => path === "edit.txt");
+  assert.ok(workingMod);
+  assert.equal(workingMod.status, "M");
+  assert.deepEqual([workingMod.additions, workingMod.deletions], [2, 1]);
+  const modPatch = await readWorkingPatch(cwd, workingMod);
+  assert.match(modPatch.text, /^\+working change$/m);
+  const workingNew = working.files.find(({ path }) => path === "untracked-note.txt");
+  assert.ok(workingNew);
+  assert.equal(workingNew.status, "?");
+  const newPatch = await readWorkingPatch(cwd, workingNew);
+  assert.match(newPatch.text, /^\+brand new file$/m);
 });
