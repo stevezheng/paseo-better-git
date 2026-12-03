@@ -1,8 +1,8 @@
 import type { PluginTheme, RpcOutput } from "@getpaseo/plugin";
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
-import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, Text, View, type TextInput as NativeTextInput, type TextStyle } from "react-native";
 import {
   actionModelSettings, gitActionModels, gitActionPatch, gitActionsState, workspaceGitAction,
@@ -10,20 +10,21 @@ import {
   type SyncPlan,
 } from "../shared/git-actions.ts";
 import { branchAction } from "../shared/branch-actions.ts";
-import { CleanupModal } from "./cleanup-modal.tsx";
-import { GitButton, IndeterminateProgressBar, SpinningIcon } from "./controls.tsx";
+import { CleanupReview } from "./cleanup-review.tsx";
+import { GitButton, IndeterminateProgressBar, InlineSection, SpinningIcon } from "./controls.tsx";
 import {
   buildFileTree, collectTreeDirPaths, collectTreeFilePaths, flattenFileTree, withAlpha,
 } from "./graph-helpers.ts";
 import {
-  formatModelSummary, formatSpeedLabel, formatThinkingLabel, ModelPickerModal, shortModelName,
+  formatModelSummary, formatSpeedLabel, formatThinkingLabel, ModelPicker, shortModelName,
   type ModelSelection,
-} from "./model-picker-modal.tsx";
+} from "./model-picker.tsx";
 
 type Colors = PluginTheme["colors"];
 type IndexFile = RpcOutput<typeof gitActionsState>["files"][number];
 type PatchTarget = { path: string; kind: "staged" | "unstaged" | "conflict" };
 type Operation = SyncPlan["kind"];
+type ModelAction = { kind: "message" | "resolve" | "analyze-cleanup" } | { kind: "merge"; plan: SyncPlan };
 
 const operationLabel = { pull: "拉取", push: "推送" };
 export const gitActionsKey = (hostId: string, workspaceId: string) => ["better-git", hostId, workspaceId, "actions"];
@@ -105,13 +106,14 @@ function statusTone(code: string | null, colors: Colors) {
   return colors.statusWarning;
 }
 
-function FileGroup({ title, files, kind, colors, busy, show, stage, stagePaths, batchLabel, onBatchStage }: {
+function FileGroup({ title, files, kind, colors, busy, show, patch, stage, stagePaths, batchLabel, onBatchStage }: {
   title: string;
   files: IndexFile[];
   kind: PatchTarget["kind"];
   colors: Colors;
   busy: boolean;
   show: (target: PatchTarget) => void;
+  patch: { target: PatchTarget; content: ReactNode } | undefined;
   stage?: (path: string) => void;
   stagePaths?: (paths: string[]) => void;
   batchLabel?: string;
@@ -210,54 +212,56 @@ function FileGroup({ title, files, kind, colors, busy, show, stage, stagePaths, 
         }
         const file = node.file;
         const code = kind === "conflict" ? "U" : file[kind];
+        const patchOpen = patch?.target.kind === kind && patch.target.path === file.path;
         return (
-          <View
-            key={`file:${file.path}`}
-            style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingLeft: depth * 10 }}
-          >
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`查看${title}差异 ${file.path}`}
-              onPress={() => show({ path: file.path, kind })}
-              style={(pressState) => ({
-                flex: 1,
-                minWidth: 0,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 6,
-                paddingHorizontal: 7,
-                paddingVertical: 5,
-                borderRadius: 5,
-                borderWidth: 1,
-                borderColor: "hovered" in pressState && pressState.hovered ? colors.border : "transparent",
-                backgroundColor: "hovered" in pressState && pressState.hovered ? colors.surface2 : colors.surface1,
-              })}
-            >
-              <Text
-                style={{
-                  color: statusTone(code, colors),
-                  fontSize: 11,
-                  fontFamily: "monospace",
-                  fontWeight: "700",
-                  width: 12,
-                  textAlign: "center",
-                }}
+          <View key={`file:${file.path}`} style={{ paddingLeft: depth * 10, gap: 4 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`查看${title}差异 ${file.path}`}
+                accessibilityState={{ expanded: patchOpen }}
+                onPress={() => show({ path: file.path, kind })}
+                style={(pressState) => ({
+                  flex: 1,
+                  minWidth: 0,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  paddingHorizontal: 7,
+                  paddingVertical: 5,
+                  borderRadius: 5,
+                  borderWidth: 1,
+                  borderColor: patchOpen ? colors.accent : "hovered" in pressState && pressState.hovered ? colors.border : "transparent",
+                  backgroundColor: "hovered" in pressState && pressState.hovered ? colors.surface2 : colors.surface1,
+                })}
               >
-                {code}
-              </Text>
-              <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12, flex: 1, minWidth: 0 }}>
-                {node.name}
-              </Text>
-            </Pressable>
-            {stage && (
-              <ActionIcon
-                colors={colors}
-                disabled={busy}
-                icon={stageIcon}
-                label={`${stageLabel} ${file.path}`}
-                onPress={() => stage(file.path)}
-              />
-            )}
+                <Text
+                  style={{
+                    color: statusTone(code, colors),
+                    fontSize: 11,
+                    fontFamily: "monospace",
+                    fontWeight: "700",
+                    width: 12,
+                    textAlign: "center",
+                  }}
+                >
+                  {code}
+                </Text>
+                <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12, flex: 1, minWidth: 0 }}>
+                  {node.name}
+                </Text>
+              </Pressable>
+              {stage && (
+                <ActionIcon
+                  colors={colors}
+                  disabled={busy}
+                  icon={stageIcon}
+                  label={`${stageLabel} ${file.path}`}
+                  onPress={() => stage(file.path)}
+                />
+              )}
+            </View>
+            {patchOpen && patch?.content}
           </View>
         );
       })}
@@ -271,7 +275,6 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
   colors: Colors;
   onChange: () => Promise<void>;
 }) {
-  const toast = useToast();
   const read = useRpc(gitActionsState);
   const readPatch = useRpc(gitActionPatch);
   const readModels = useRpc(gitActionModels);
@@ -283,11 +286,9 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
   const [composerFocused, setComposerFocused] = useState(false);
   const messageInputRef = useRef<NativeTextInput>(null);
   const [expanded, setExpanded] = useState(false);
-  const [showModels, setShowModels] = useState(false);
+  const [modelPicker, setModelPicker] = useState<ModelAction["kind"]>();
   const [pickedModel, setPickedModel] = useState<{ hostId: string; selection: ModelSelection }>();
-  const [deferred, setDeferred] = useState<
-    { kind: "message" | "resolve" | "analyze-cleanup" } | { kind: "merge"; plan: SyncPlan }
-  >();
+  const [deferred, setDeferred] = useState<ModelAction>();
   const [cleanupReport, setCleanupReport] = useState<CleanupReport>();
   const [remotePicker, setRemotePicker] = useState<Operation>();
   const [plan, setPlan] = useState<SyncPlan>();
@@ -300,7 +301,7 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
   const modelQuery = useQuery({
     queryKey: ["better-git", hostId, workspaceId, "action-models"],
     queryFn: () => readModels({ workspaceId }),
-    enabled: showModels,
+    enabled: Boolean(modelPicker),
     staleTime: 60_000,
     retry: false,
   });
@@ -321,10 +322,10 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
     formatThinkingLabel(currentSelection.thinkingOptionId, matchedModel?.thinkingOptions),
     formatSpeedLabel(currentSelection.speed),
   );
-  const preview = useQuery({
+  const patchQuery = useQuery({
     queryKey: [...stateKey, "patch", patch?.path ?? null, patch?.kind ?? null],
     queryFn: () => readPatch({ workspaceId, ...patch! }),
-    enabled: Boolean(patch),
+    enabled: Boolean(patch && (expanded || state?.merge)),
     gcTime: 0,
     retry: false,
   });
@@ -350,9 +351,8 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
       if (data.cleanup) setCleanupReport(data.cleanup);
       if (action.kind === "apply-cleanup") setCleanupReport(undefined);
       if (action.kind === "merge" || action.kind === "resolve") setExpanded(true);
-      if (data.notice) toast.show(data.notice, { variant: "info" });
+      if (action.kind === "finish" || action.kind === "abort") setConfirmAbort(false);
     },
-    onError: (error) => toast.error(error.message),
     onSettled: onChange,
   });
 
@@ -365,15 +365,13 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
   const syncReady = Boolean(state?.branch && state.remotes.length && !state.busyGit);
   const label = { color: colors.foregroundMuted, fontSize: 12 };
 
-  const runModelAction = (
-    action: { kind: "message" | "resolve" | "analyze-cleanup" } | { kind: "merge"; plan: SyncPlan },
-    selected: ModelSelection,
-  ) => {
+  const runModelAction = (action: ModelAction, selected: ModelSelection) => {
     if (!selected.model) {
       setDeferred(action);
-      setShowModels(true);
+      setModelPicker(action.kind);
       return;
     }
+    if (modelPicker === action.kind) closeModelPicker();
     const modelArgs = {
       model: selected.model,
       ...(selected.thinkingOptionId ? { thinkingOptionId: selected.thinkingOptionId } : {}),
@@ -392,7 +390,7 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
 
   const confirmModel = (selected: ModelSelection) => {
     setPickedModel({ hostId, selection: selected });
-    setShowModels(false);
+    closeModelPicker();
     if (preference.status === "ready") {
       const nextHostPref: HostModelPreference = {
         model: selected.model,
@@ -402,11 +400,28 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
       void preference.save({ hosts: { ...preference.values.hosts, [hostId]: nextHostPref } }, preference.revision);
     }
     if (deferred) runModelAction(deferred, selected);
+  };
+
+  const closeModelPicker = () => {
+    setModelPicker(undefined);
     setDeferred(undefined);
+  };
+
+  const toggleModelPicker = (kind: ModelAction["kind"]) => {
+    setDeferred(undefined);
+    setModelPicker(modelPicker === kind ? undefined : kind);
+  };
+
+  const closeSync = () => {
+    setPlan(undefined);
+    setRemotePicker(undefined);
+    if (modelPicker === "merge") closeModelPicker();
   };
 
   const chooseSync = (operation: Operation) => {
     if (!state) return;
+    closeSync();
+    mutation.reset();
     if (!state.upstream && state.remotes.length > 1) setRemotePicker(operation);
     else mutation.mutate({ kind: "inspect", operation });
   };
@@ -447,17 +462,60 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
     Platform.OS === "web"
       ? ({ outlineStyle: "none", outlineWidth: 0, outlineColor: "transparent" } as unknown as TextStyle)
       : undefined;
+  const feedbackText = !busy && (mutation.error?.message ?? mutation.data?.notice);
+  const feedback = feedbackText ? (
+    <Text accessibilityRole={mutation.isError ? "alert" : undefined} accessibilityLiveRegion="polite"
+      style={mutation.isError ? { ...label, color: colors.statusDanger } : label}>
+      {feedbackText}
+    </Text>
+  ) : null;
+  const feedbackKind = mutation.variables?.kind;
+  const syncFeedback = feedbackKind === "fetch" || feedbackKind === "inspect" || feedbackKind === "sync" ||
+    feedbackKind === "merge" || feedbackKind === "resolve" || feedbackKind === "finish" || feedbackKind === "abort";
+  const commitFeedback = feedbackKind === "commit" || feedbackKind === "message";
+  const picker = modelPicker && (
+    <ModelPicker
+      hostId={hostId}
+      workspaceId={workspaceId}
+      colors={colors}
+      busy={busy}
+      models={modelQuery.data}
+      modelsLoading={modelQuery.isFetching}
+      modelsError={modelQuery.error}
+      onRetryModels={() => void modelQuery.refetch()}
+      current={{ ...currentSelection, name: baseModelName || undefined }}
+      confirmLabel={deferred ? "确认并继续" : "确定"}
+      onClose={closeModelPicker}
+      onConfirm={confirmModel}
+    />
+  );
+  const openPatch = (target: PatchTarget) => setPatch((current) =>
+    current?.path === target.path && current.kind === target.kind ? undefined : target);
+  const patchPreview = patch && {
+    target: patch,
+    content: (
+      <InlineSection colors={colors} title={patch.path} onClose={() => setPatch(undefined)}>
+        {patchQuery.isFetching && <Text style={label}>正在读取差异…</Text>}
+        {patchQuery.error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{patchQuery.error.message}</Text>}
+        {patchQuery.data && (
+          <>
+            {patchQuery.data.truncated && <Text style={label}>预览已截断</Text>}
+            <ScrollView nestedScrollEnabled style={{ flexGrow: 0, maxHeight: 180 }}>
+              <Text selectable style={{ color: colors.foreground, fontFamily: "monospace", fontSize: 12 }}>
+                {patchQuery.data.text || "没有可显示的文本差异。"}
+              </Text>
+            </ScrollView>
+          </>
+        )}
+      </InlineSection>
+    ),
+  };
 
   return (
-    <View
-      style={{
-        position: "relative",
-        gap: 6,
-        paddingHorizontal: 10,
-        paddingVertical: 7,
-        borderColor: colors.border,
-        borderBottomWidth: 1,
-      }}
+    <ScrollView
+      style={{ flexGrow: 0, maxHeight: "65%", borderColor: colors.border, borderBottomWidth: 1 }}
+      contentContainerStyle={{ position: "relative", gap: 6, paddingHorizontal: 10, paddingVertical: 7 }}
+      keyboardShouldPersistTaps="handled"
     >
       <IndeterminateProgressBar color={colors.accent} visible={showPanelProgress} position="top" />
       <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -484,9 +542,56 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
           label={fetching ? "Fetch…" : "Fetch"}
           loading={fetching}
           disabled={busy || !state?.remotes.length}
-          onPress={() => mutation.mutate({ kind: "fetch" })}
+          onPress={() => {
+            closeSync();
+            mutation.mutate({ kind: "fetch" });
+          }}
         />
       </View>
+      {remotePicker && (
+        <InlineSection colors={colors} title={`${operationLabel[remotePicker]} · 选择远端`} onClose={closeSync}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+            {state?.remotes.map((remote) => (
+              <GitButton key={remote} colors={colors} label={remote} disabled={busy} onPress={() => {
+                setRemotePicker(undefined);
+                mutation.mutate({ kind: "inspect", operation: remotePicker, remote });
+              }} />
+            ))}
+          </View>
+        </InlineSection>
+      )}
+      {plan && (
+        <InlineSection colors={colors} title={`${operationLabel[plan.kind]}预览`} onClose={closeSync}>
+          <Text selectable style={{ color: colors.foreground }}>{plan.branch} {plan.kind === "push" ? "→" : "←"} {remoteLabel(plan)}</Text>
+          <Text style={label}>本地领先 {plan.ahead} 个提交 · 落后 {plan.behind} 个提交</Text>
+          {plan.firstPush && <Text style={label}>首次推送将建立上游跟踪。</Text>}
+          {plan.ahead > 0 && plan.behind > 0 ? (
+            <>
+              <Text style={label}>两侧都有新提交。合并后可审核结果，再确认完成。</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                <GitButton colors={colors} icon="Sparkles" label="合并并让 AI 解决"
+                  disabled={busy || Boolean(state?.files.length || state?.busyGit)}
+                  onPress={() => runModelAction({ kind: "merge", plan }, currentSelection)} />
+                <ModelPickerButton colors={colors} modelName={modelName} disabled={busy}
+                  onPress={() => toggleModelPicker("merge")} />
+              </View>
+              {Boolean(state?.files.length) && <Text style={label}>请先提交或保留当前改动。</Text>}
+              {modelPicker === "merge" && picker}
+            </>
+          ) : plan.kind === "push" && plan.behind ? (
+            <GitButton colors={colors} label="先拉取远端更新" disabled={busy} onPress={() => {
+              closeSync();
+              mutation.mutate({ kind: "inspect", operation: "pull", remote: plan.remote });
+            }} />
+          ) : plan.kind === "pull" && !plan.behind ? (
+            <Text style={label}>无需拉取远端更新。</Text>
+          ) : (
+            <GitButton colors={colors} label={`确认${operationLabel[plan.kind]}`} disabled={busy}
+              onPress={() => { closeSync(); mutation.mutate({ kind: "sync", plan }); }} />
+          )}
+        </InlineSection>
+      )}
+      {syncFeedback && feedback}
       {state?.merge ? (
         <View style={{ gap: 6 }}>
           <Text style={label}>合并 {remoteLabel(state.merge)} · {conflicts.length ? `剩余 ${conflicts.length} 个冲突` : "请审核已暂存的合并差异"}</Text>
@@ -501,7 +606,7 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
                 onPress={() => runModelAction({ kind: "resolve" }, currentSelection)}
               />
               <ModelPickerButton colors={colors} modelName={modelName} disabled={busy}
-                onPress={() => setShowModels(true)} />
+                onPress={() => toggleModelPicker("resolve")} />
             </>}
             <GitButton
               colors={colors}
@@ -518,6 +623,16 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
               onPress={() => setConfirmAbort(true)}
             />
           </View>
+          {conflicts.length > 0 && modelPicker === "resolve" && picker}
+          {confirmAbort && (
+            <InlineSection colors={colors} title="取消本次合并" onClose={() => setConfirmAbort(false)}>
+              <Text style={label}>撤销本次合并和已经应用的冲突解决结果，回到合并前。</Text>
+              <GitButton colors={colors} label="确认取消合并" disabled={busy} onPress={() => {
+                setConfirmAbort(false);
+                mutation.mutate({ kind: "abort", revision: state.revision });
+              }} />
+            </InlineSection>
+          )}
         </View>
       ) : (
         <>
@@ -580,7 +695,7 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
                   modelName={modelName}
                   disabled={busy}
                   compact
-                  onPress={() => setShowModels(true)}
+                  onPress={() => toggleModelPicker("message")}
                 />
               </View>
               <GitButton
@@ -595,6 +710,7 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
               />
             </View>
           </View>
+          {modelPicker === "message" && picker}
           <GitButton
             colors={colors}
             icon="Check"
@@ -611,6 +727,7 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
             onPress={() => state && mutation.mutate({ kind: "commit", revision: state.revision, message })}
           />
           {state?.busyGit && <Text style={label}>请先完成当前 Git 操作。</Text>}
+          {commitFeedback && feedback}
         </>
       )}
       {status.error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{status.error.message}</Text>}
@@ -655,14 +772,28 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
               </Pressable>
             </View>
           )}
-          <ScrollView style={{ maxHeight: 220 }} contentContainerStyle={{ gap: 8 }}>
+          {modelPicker === "analyze-cleanup" && picker}
+          {!syncFeedback && !commitFeedback && feedback}
+          {cleanupReport && !state?.merge && (
+            <CleanupReview
+              colors={colors}
+              report={cleanupReport}
+              busy={busy}
+              onClose={() => setCleanupReport(undefined)}
+              onApply={({ unstagePaths, ignorePatterns }) => {
+                if (state) mutation.mutate({ kind: "apply-cleanup", revision: state.revision, unstagePaths, ignorePatterns });
+              }}
+            />
+          )}
+          <View style={{ gap: 8 }}>
             <FileGroup
               title="冲突"
               files={conflicts}
               kind="conflict"
               colors={colors}
               busy={busy}
-              show={setPatch}
+              show={openPatch}
+              patch={patchPreview}
               stage={(path) => changeStage(path, "stage")}
             />
             <FileGroup
@@ -671,7 +802,8 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
               kind="staged"
               colors={colors}
               busy={busy}
-              show={setPatch}
+              show={openPatch}
+              patch={patchPreview}
               stage={state?.busyGit ? undefined : (path) => changeStage(path, "unstage")}
               stagePaths={state?.busyGit ? undefined : (paths) => changeStageMany(paths, "unstage-paths")}
               batchLabel="全部取消"
@@ -683,101 +815,17 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
               kind="unstaged"
               colors={colors}
               busy={busy}
-              show={setPatch}
+              show={openPatch}
+              patch={patchPreview}
               stage={(path) => changeStage(path, "stage")}
               stagePaths={(paths) => changeStageMany(paths, "stage-paths")}
               batchLabel="全部暂存"
               onBatchStage={state?.busyGit ? undefined : () => state && mutation.mutate({ kind: "stage-all", revision: state.revision })}
             />
             {state && !state.files.length && <Text style={label}>没有文件改动</Text>}
-          </ScrollView>
+          </View>
         </View>
       )}
-      <CleanupModal
-        colors={colors}
-        report={cleanupReport}
-        busy={busy}
-        onClose={() => setCleanupReport(undefined)}
-        onApply={({ unstagePaths, ignorePatterns }) => {
-          if (state) mutation.mutate({ kind: "apply-cleanup", revision: state.revision, unstagePaths, ignorePatterns });
-        }}
-      />
-      <ModelPickerModal
-        open={showModels}
-        hostId={hostId}
-        workspaceId={workspaceId}
-        colors={colors}
-        models={modelQuery.data}
-        modelsLoading={modelQuery.isFetching}
-        modelsError={modelQuery.error}
-        onRetryModels={() => void modelQuery.refetch()}
-        current={{ ...currentSelection, name: baseModelName || undefined }}
-        confirmLabel={deferred ? "确认并继续" : "确定"}
-        onClose={() => { setShowModels(false); setDeferred(undefined); }}
-        onConfirm={confirmModel}
-      />
-      <Modal title="选择远端" open={Boolean(remotePicker)} onOpenChange={(open) => !open && setRemotePicker(undefined)}>
-        <Modal.Content>
-          {state?.remotes.map((remote) => (
-            <GitButton key={remote} colors={colors} label={remote} onPress={() => {
-              if (remotePicker) mutation.mutate({ kind: "inspect", operation: remotePicker, remote });
-              setRemotePicker(undefined);
-            }} />
-          ))}
-        </Modal.Content>
-      </Modal>
-      <Modal title={plan ? `${operationLabel[plan.kind]}预览` : "同步预览"}
-        open={Boolean(plan && !showModels)} onOpenChange={(open) => { if (!open && !showModels) setPlan(undefined); }}>
-        <Modal.Content>
-          {plan && <>
-            <Text selectable style={{ color: colors.foreground }}>{plan.branch} {plan.kind === "push" ? "→" : "←"} {remoteLabel(plan)}</Text>
-            <Text style={label}>本地领先 {plan.ahead} 个提交 · 落后 {plan.behind} 个提交</Text>
-            {plan.firstPush && <Text style={label}>首次推送将建立上游跟踪。</Text>}
-            {plan.ahead > 0 && plan.behind > 0 ? (
-              <View style={{ gap: 6 }}>
-                <Text style={label}>两侧都有新提交。合并后可审核结果，再确认完成。</Text>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                  <GitButton colors={colors} icon="Sparkles" label="合并并让 AI 解决"
-                    disabled={busy || Boolean(state?.files.length || state?.busyGit)}
-                    onPress={() => runModelAction({ kind: "merge", plan }, currentSelection)} />
-                  <ModelPickerButton colors={colors} modelName={modelName} disabled={busy}
-                    onPress={() => setShowModels(true)} />
-                </View>
-                {Boolean(state?.files.length) && <Text style={label}>请先提交或保留当前改动。</Text>}
-              </View>
-            ) : plan.kind === "push" && plan.behind ? (
-              <GitButton colors={colors} label="先拉取远端更新" disabled={busy} onPress={() => {
-                setPlan(undefined);
-                mutation.mutate({ kind: "inspect", operation: "pull", remote: plan.remote });
-              }} />
-            ) : (
-              <GitButton colors={colors} label={`确认${operationLabel[plan.kind]}`} disabled={busy}
-                onPress={() => { setPlan(undefined); mutation.mutate({ kind: "sync", plan }); }} />
-            )}
-          </>}
-        </Modal.Content>
-      </Modal>
-      <Modal title={patch?.path ?? "查看差异"} open={Boolean(patch)} onOpenChange={(open) => !open && setPatch(undefined)}>
-        <Modal.Content>
-          {preview.isFetching && <Text style={label}>正在读取差异…</Text>}
-          {preview.error && <Text style={{ color: colors.statusDanger }}>{preview.error.message}</Text>}
-          {preview.data && <>
-            {preview.data.truncated && <Text style={label}>预览已截断</Text>}
-            <Text selectable style={{ color: colors.foreground, fontFamily: "monospace", fontSize: 12 }}>
-              {preview.data.text || "没有可显示的文本差异。"}
-            </Text>
-          </>}
-        </Modal.Content>
-      </Modal>
-      <Modal title="取消本次合并" open={confirmAbort} onOpenChange={setConfirmAbort}>
-        <Modal.Content>
-          <Text style={label}>撤销本次合并和已经应用的冲突解决结果，回到合并前。</Text>
-          <GitButton colors={colors} label="确认取消合并" disabled={busy} onPress={() => {
-            setConfirmAbort(false);
-            if (state) mutation.mutate({ kind: "abort", revision: state.revision });
-          }} />
-        </Modal.Content>
-      </Modal>
-    </View>
+    </ScrollView>
   );
 }

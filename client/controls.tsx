@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Animated, Easing, Platform, Pressable, Text, View, type ViewStyle } from "react-native";
 import { type RefPill, withAlpha } from "./graph-helpers.ts";
 
@@ -209,6 +209,25 @@ export function GitButton({
         </Text>
       ) : null}
     </Pressable>
+  );
+}
+
+export function InlineSection({ colors, title, onClose, children }: {
+  colors: PluginTheme["colors"];
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <View style={{ gap: 6, padding: 8, borderWidth: 1, borderColor: colors.border, borderRadius: 6 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+        <Text accessibilityRole="header" style={{ flex: 1, color: colors.foreground, fontSize: 12, fontWeight: "600" }}>
+          {title}
+        </Text>
+        <GitButton colors={colors} compact subtle icon="X" accessibilityLabel={`收起${title}`} onPress={onClose} />
+      </View>
+      {children}
+    </View>
   );
 }
 
