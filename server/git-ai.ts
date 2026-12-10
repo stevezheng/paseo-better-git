@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +16,7 @@ export type GitPaseo = PluginHandlerContext["paseo"];
 export type ModelRunOptions = {
   thinkingOptionId?: string;
   speed?: SpeedOption;
+  signal?: AbortSignal;
 };
 export type GenerateText = <Schema extends z.ZodType>(
   model: string, instruction: string, data: string, schema: Schema, options?: ModelRunOptions,
@@ -27,6 +29,12 @@ const resolutionSchema = z.object({
 const conflictMarker = /^(?:<{7,}|\|{7,}|={7,}|>{7,})(?:[ \t].*|\r?)$/m;
 const maxBlobBytes = 12_000;
 const maxPromptChars = 65_000;
+
+export const commitMessageCancelled = new Error("已中断生成提交说明。");
+
+function throwIfGenerationCancelled(signal?: AbortSignal) {
+  if (signal?.aborted) throw commitMessageCancelled;
+}
 
 export async function actionModels(paseo: GitPaseo, cwd: string): Promise<GitActionModel[]> {
   const { entries } = await paseo.providers.waitForReady({ cwd, timeoutMs: 10_000 });
@@ -109,7 +117,10 @@ export async function actionModelControls(
 
 export function textGenerator(paseo: GitPaseo, cwd: string): GenerateText {
   return async (model, instruction, data, schema, runOptions) => {
+    const signal = runOptions?.signal;
+    throwIfGenerationCancelled(signal);
     const matched = (await actionModels(paseo, cwd)).find((entry) => entry.id === model);
+    throwIfGenerationCancelled(signal);
     if (!matched) {
       throw new Error("所选模型在当前主机不可用，请重新选择。");
     }
@@ -130,6 +141,7 @@ export function textGenerator(paseo: GitPaseo, cwd: string): GenerateText {
     };
     const directory = await mkdtemp(join(tmpdir(), "better-git-ai-"));
     try {
+      throwIfGenerationCancelled(signal);
       const agent = await paseo.agents.create({
         cwd: directory,
         title: "Better Git",
@@ -143,15 +155,27 @@ export function textGenerator(paseo: GitPaseo, cwd: string): GenerateText {
         outputSchema: z.toJSONSchema(schema, { io: "input" }),
         prompt: `${instruction}\nRespond with a JSON object.\n\n${data}`,
       });
+      let abortListener: ReturnType<typeof addAbortListener> | undefined;
       try {
-        const result = await agent.waitForFinish(90_000);
+        throwIfGenerationCancelled(signal);
+        const finished = agent.waitForFinish(90_000);
+        const result = signal ? await Promise.race([
+          finished,
+          new Promise<never>((_, reject) => {
+            abortListener = addAbortListener(signal, () => reject(commitMessageCancelled));
+          }),
+        ]) : await finished;
+        throwIfGenerationCancelled(signal);
         if (result.status !== "idle" || !result.lastMessage) {
           throw new Error(result.error ?? "模型没有返回结果，请重试或切换模型。");
         }
         const response = result.lastMessage.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, "$1");
         return schema.parse(JSON.parse(response));
       } finally {
-        await agent.archive().catch(() => {});
+        abortListener?.[Symbol.dispose]();
+        await agent.archive().catch((error: unknown) => {
+          if (signal?.aborted) throw error;
+        });
       }
     } finally {
       await rm(directory, { recursive: true, force: true });
@@ -167,6 +191,7 @@ export async function draftCommitMessage(
   runOptions?: ModelRunOptions,
 ) {
   let index = await readIndex(cwd);
+  throwIfGenerationCancelled(runOptions?.signal);
   requireRevision(index.revision, revision);
   if (!index.branch || index.busyGit || index.files.some((file) => file.conflict)) {
     throw new Error("请切换到分支并完成当前 Git 操作或冲突处理。");
@@ -182,6 +207,7 @@ export async function draftCommitMessage(
   }
   const paths = index.files.filter((file) => file.staged).map(({ path, staged }) => ({ path, staged }));
   if (!paths.length) throw new Error("当前没有可提交的改动。");
+  throwIfGenerationCancelled(runOptions?.signal);
   const patch = await gitPreview(cwd, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"], maxPromptChars);
   const { message } = await generate(model, "Write a concise Simplified Chinese Conventional Commit message describing the staged diff. Return {\"message\": \"…\"}.",
     JSON.stringify({ paths, diff: patch.text, truncated: patch.truncated }),

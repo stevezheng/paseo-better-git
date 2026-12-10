@@ -218,6 +218,13 @@ export const workspaceGitActionResult = defineRpc({
   output: z.discriminatedUnion("status", [
     z.object({ status: z.literal("pending") }),
     z.object({ status: z.literal("done"), result: actionResult }),
+    z.object({ status: z.literal("cancelled") }),
     z.object({ status: z.literal("error"), error: z.string() }),
   ]),
+});
+
+export const cancelCommitMessage = defineRpc({
+  name: "git.cancel-commit-message",
+  input: z.object({ workspaceId, id: z.string() }),
+  output: z.object({}),
 });

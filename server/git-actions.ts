@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  gitActionModelControls, gitActionModels, gitActionPatch, gitActionsState, workspaceGitAction, workspaceGitActionResult,
-  type ActionResult, type GitAction, type SpeedOption,
+  cancelCommitMessage, gitActionModelControls, gitActionModels, gitActionPatch, gitActionsState, workspaceGitAction,
+  workspaceGitActionResult, type ActionResult, type GitAction, type SpeedOption,
 } from "../shared/git-actions.ts";
 import {
-  actionModelControls, actionModels, analyzeCleanup, draftCommitMessage, resolveMergeFiles, textGenerator,
+  actionModelControls, actionModels, analyzeCleanup, commitMessageCancelled, draftCommitMessage, resolveMergeFiles, textGenerator,
   type GenerateText, type ModelRunOptions,
 } from "./git-ai.ts";
 import { actionPatch, applyCleanup, changeStage, changeStagePaths, commitIndex, readIndex, stageAll, unstageAll } from "./git-index.ts";
@@ -32,7 +32,9 @@ function modelRunOptions(action: { thinkingOptionId?: string; speed?: SpeedOptio
   };
 }
 
-export async function runGitAction(cwd: string, action: GitAction, generate: GenerateText): Promise<ActionResult> {
+export async function runGitAction(
+  cwd: string, action: GitAction, generate: GenerateText, signal?: AbortSignal,
+): Promise<ActionResult> {
   switch (action.kind) {
     case "stage":
     case "unstage":
@@ -56,7 +58,8 @@ export async function runGitAction(cwd: string, action: GitAction, generate: Gen
       await commitIndex(cwd, action.revision, action.message);
       return { notice: "已提交暂存的改动。" };
     case "message":
-      return draftCommitMessage(cwd, action.revision, action.model, generate, modelRunOptions(action));
+      return draftCommitMessage(cwd, action.revision, action.model, generate,
+        signal ? { ...modelRunOptions(action), signal } : modelRunOptions(action));
     case "inspect":
       return { plan: await inspectSync(cwd, action.operation, action.remote) };
     case "sync":
@@ -75,10 +78,13 @@ export async function runGitAction(cwd: string, action: GitAction, generate: Gen
 type JobState =
   | { status: "pending" }
   | { status: "done"; result: ActionResult }
+  | { status: "cancelled" }
   | { status: "error"; error: string };
 
+type Job = { workspaceId: string; state: JobState; controller?: AbortController };
+
 export function registerGitActions(server: PluginServerContext) {
-  const jobs = new Map<string, { workspaceId: string; state: JobState }>();
+  const jobs = new Map<string, Job>();
   server.handle(gitActionsState, async ({ workspaceId }, { paseo }) => {
     const { cwd } = await workspaceCheckout(paseo, workspaceId);
     const { branch, revision, files, busyGit } = await readIndex(cwd);
@@ -94,17 +100,32 @@ export function registerGitActions(server: PluginServerContext) {
   server.handle(workspaceGitAction, async ({ workspaceId, action }, { paseo }) => {
     const { cwd } = await workspaceCheckout(paseo, workspaceId);
     const id = randomUUID();
-    const job: { workspaceId: string; state: JobState } = { workspaceId, state: { status: "pending" } };
+    const controller = action.kind === "message" ? new AbortController() : undefined;
+    const signal = controller?.signal;
+    const job: Job = { workspaceId, controller, state: { status: "pending" } };
     jobs.set(id, job);
-    void runExclusiveGit(cwd, () => runGitAction(cwd, action, textGenerator(paseo, cwd)))
-      .then((result) => { job.state = { status: "done", result }; }, (error: unknown) => {
-        job.state = { status: "error", error: error instanceof Error ? error.message : String(error) };
-      })
+    void runExclusiveGit(cwd, () => runGitAction(cwd, action, textGenerator(paseo, cwd), signal))
+      .then(
+        (result) => { job.state = signal?.aborted ? { status: "cancelled" } : { status: "done", result }; },
+        (error: unknown) => {
+          job.state = error === commitMessageCancelled
+            ? { status: "cancelled" }
+            : { status: "error", error: error instanceof Error ? error.message : String(error) };
+        },
+      )
       .finally(() => { setTimeout(() => jobs.delete(id), 300_000).unref(); });
     return { id };
   });
   server.handle(workspaceGitActionResult, ({ workspaceId, id }) => {
     const job = jobs.get(id);
     return job?.workspaceId === workspaceId ? job.state : { status: "error" as const, error: "操作记录已失效，请刷新查看 Git 状态。" };
+  });
+  server.handle(cancelCommitMessage, ({ workspaceId, id }) => {
+    const job = jobs.get(id);
+    if (job?.workspaceId !== workspaceId || !job.controller) {
+      throw new Error("生成记录已失效，请刷新查看 Git 状态。");
+    }
+    if (job.state.status === "pending") job.controller.abort();
+    return {};
   });
 }

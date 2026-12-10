@@ -3,9 +3,12 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import type { PluginRpcContract } from "@getpaseo/plugin";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { actionModelSettings } from "../shared/git-actions.ts";
-import { runGitAction } from "./git-actions.ts";
+import { actionModelSettings, cancelCommitMessage, workspaceGitAction, workspaceGitActionResult } from "../shared/git-actions.ts";
+import { registerGitActions, runGitAction } from "./git-actions.ts";
 import {
   actionModelControls, actionModels, textGenerator, type GenerateText, type GitPaseo,
 } from "./git-ai.ts";
@@ -95,6 +98,78 @@ test("stages all changes for an AI draft when the index is empty", async (contex
   await runGitAction(cwd, { kind: "commit", revision: reviewed.revision, message: draft.message! }, noModel);
   assert.equal(await git(cwd, ["show", "-s", "--format=%s", "HEAD"]), "feat: 更新测试文件\n");
   assert.deepEqual((await readIndex(cwd)).files, []);
+});
+
+test("cancels only the requested commit draft and allows another generation", { timeout: 5_000 }, async (context) => {
+  const { cwd } = await fixture(context);
+  await writeFile(join(cwd, "note.txt"), "hello\n");
+  let enterWait!: () => void;
+  const waiting = new Promise<void>((resolve) => { enterWait = resolve; });
+  const generated = { status: "idle", lastMessage: JSON.stringify({ message: "feat: 添加说明" }) };
+  let finishFirst!: (result: typeof generated) => void;
+  const firstResult = new Promise<typeof generated>((resolve) => { finishFirst = resolve; });
+  let created = 0;
+  let archived = 0;
+  const paseo = {
+    workspaces: { ref: () => ({ refresh: async () => ({ projectKind: "git", workspaceDirectory: cwd }) }) },
+    providers: {
+      waitForReady: async () => ({ entries: [{
+        provider: "test",
+        status: "ready",
+        models: [{ id: "model", label: "Test" }],
+      }] }),
+    },
+    agents: {
+      create: async () => {
+        const first = ++created === 1;
+        return {
+          waitForFinish: async () => {
+            if (!first) return generated;
+            enterWait();
+            return firstResult;
+          },
+          archive: async () => { archived++; },
+        };
+      },
+    },
+  };
+  type Handler = (input: unknown, context: { paseo: typeof paseo }) => unknown;
+  const handlers = new Map<string, Handler>();
+  registerGitActions({
+    handle: (contract: PluginRpcContract, handler: Handler) => handlers.set(contract.name, handler),
+  } as unknown as PluginServerContext);
+  const call = async <Input extends z.ZodType, Output extends z.ZodType>(
+    contract: PluginRpcContract<Input, Output>, input: z.output<Input>,
+  ): Promise<z.output<Output>> => contract.output.parse(
+    await handlers.get(contract.name)!(contract.input.parse(input), { paseo }),
+  );
+  const workspaceId = "workspace";
+  const start = async () => call(workspaceGitAction, {
+    workspaceId,
+    action: { kind: "message", model: "test/model", revision: (await readIndex(cwd)).revision },
+  });
+  const waitForJob = async (id: string) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const state = await call(workspaceGitActionResult, { workspaceId, id });
+      if (state.status !== "pending") return state;
+      await delay(10);
+    }
+    assert.fail("Git job did not finish");
+  };
+
+  const { id } = await start();
+  await waiting;
+  await assert.rejects(call(cancelCommitMessage, { workspaceId: "other", id }), /生成记录已失效/);
+  assert.deepEqual(await call(workspaceGitActionResult, { workspaceId, id }), { status: "pending" });
+  await call(cancelCommitMessage, { workspaceId, id });
+  assert.deepEqual(await waitForJob(id), { status: "cancelled" });
+  assert.equal(archived, 1);
+  assert.equal((await readIndex(cwd)).files[0].staged, "A");
+
+  finishFirst(generated);
+  assert.deepEqual(await waitForJob((await start()).id), { status: "done", result: { message: "feat: 添加说明" } });
+  assert.deepEqual(await call(workspaceGitActionResult, { workspaceId, id }), { status: "cancelled" });
+  assert.equal(archived, 2);
 });
 
 test("previews first push, fast-forwards, and requires review before pushing a resolved merge", async (context) => {

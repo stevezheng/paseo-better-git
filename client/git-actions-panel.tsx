@@ -5,7 +5,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, Text, View, type TextInput as NativeTextInput, type TextStyle } from "react-native";
 import {
-  actionModelSettings, gitActionModels, gitActionPatch, gitActionsState, workspaceGitAction,
+  actionModelSettings, cancelCommitMessage, gitActionModels, gitActionPatch, gitActionsState, workspaceGitAction,
   workspaceGitActionResult, type ActionResult, type CleanupReport, type GitAction, type HostModelPreference,
   type SyncPlan,
 } from "../shared/git-actions.ts";
@@ -280,9 +280,11 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
   const readModels = useRpc(gitActionModels);
   const start = useRpc(workspaceGitAction);
   const result = useRpc(workspaceGitActionResult);
+  const cancelMessage = useRpc(cancelCommitMessage);
   const fetchRefs = useRpc(branchAction);
   const preference = useSettings(actionModelSettings);
   const [message, setMessage] = useState("");
+  const [messageJobId, setMessageJobId] = useState<string>();
   const [composerFocused, setComposerFocused] = useState(false);
   const messageInputRef = useRef<NativeTextInput>(null);
   const [expanded, setExpanded] = useState(false);
@@ -330,6 +332,9 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
     retry: false,
   });
 
+  const stopMessage = useMutation({
+    mutationFn: (id: string) => cancelMessage({ workspaceId, id }),
+  });
   const mutation = useMutation({
     mutationFn: async (action: GitAction | { kind: "fetch" }): Promise<ActionResult> => {
       if (action.kind === "fetch") {
@@ -337,11 +342,17 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
         return { notice: warning ?? "Fetch 完成。" };
       }
       const { id } = await start({ workspaceId, action });
-      for (;;) {
-        const job = await result({ workspaceId, id });
-        if (job.status === "done") return job.result;
-        if (job.status === "error") throw new Error(job.error);
-        await new Promise((resolve) => setTimeout(resolve, 550));
+      if (action.kind === "message") setMessageJobId(id);
+      try {
+        for (;;) {
+          const job = await result({ workspaceId, id });
+          if (job.status === "done") return job.result;
+          if (job.status === "cancelled") return { notice: "已中断生成提交说明。" };
+          if (job.status === "error") throw new Error(job.error);
+          await new Promise((resolve) => setTimeout(resolve, 550));
+        }
+      } finally {
+        if (action.kind === "message") setMessageJobId(undefined);
       }
     },
     onSuccess: (data, action) => {
@@ -442,6 +453,8 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
 
   const activeAction = busy ? mutation.variables : undefined;
   const generatingMessage = activeAction?.kind === "message";
+  const currentStop = Boolean(messageJobId && stopMessage.variables === messageJobId);
+  const stoppingMessage = currentStop && (stopMessage.isPending || stopMessage.isSuccess);
   const analyzingCleanup = activeAction?.kind === "analyze-cleanup";
   const committing = activeAction?.kind === "commit";
   const fetching = activeAction?.kind === "fetch";
@@ -698,16 +711,28 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
                   onPress={() => toggleModelPicker("message")}
                 />
               </View>
-              <GitButton
-                colors={colors}
-                compact
-                icon="Sparkles"
-                label={generatingMessage ? "生成中…" : "生成说明"}
-                loading={generatingMessage}
-                accessibilityLabel={staged.length ? "AI 生成提交说明" : "暂存全部改动并生成提交说明"}
-                disabled={busy || !messageReady}
-                onPress={() => runModelAction({ kind: "message" }, currentSelection)}
-              />
+              {generatingMessage ? (
+                <GitButton
+                  colors={colors}
+                  compact
+                  icon="Square"
+                  label={stoppingMessage ? "中断中…" : "中断"}
+                  accessibilityLabel={stoppingMessage ? "正在中断生成提交说明" : "中断生成提交说明"}
+                  disabled={!messageJobId}
+                  loading={stoppingMessage}
+                  onPress={() => messageJobId && stopMessage.mutate(messageJobId)}
+                />
+              ) : (
+                <GitButton
+                  colors={colors}
+                  compact
+                  icon="Sparkles"
+                  label="生成说明"
+                  accessibilityLabel={staged.length ? "AI 生成提交说明" : "暂存全部改动并生成提交说明"}
+                  disabled={busy || !messageReady}
+                  onPress={() => runModelAction({ kind: "message" }, currentSelection)}
+                />
+              )}
             </View>
           </View>
           {modelPicker === "message" && picker}
@@ -727,6 +752,11 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
             onPress={() => state && mutation.mutate({ kind: "commit", revision: state.revision, message })}
           />
           {state?.busyGit && <Text style={label}>请先完成当前 Git 操作。</Text>}
+          {currentStop && stopMessage.error && (
+            <Text accessibilityRole="alert" style={{ ...label, color: colors.statusDanger }}>
+              中断请求失败：{stopMessage.error.message}
+            </Text>
+          )}
           {commitFeedback && feedback}
         </>
       )}
