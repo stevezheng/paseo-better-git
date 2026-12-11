@@ -6,6 +6,7 @@ import { ActivityIndicator, Pressable, Text, View, type FlatList as NativeFlatLi
 import { z } from "zod";
 import { branchAction, checkoutBlockedByChanges, checkoutBlockedByWorktree, type BranchAction } from "../shared/branch-actions.ts";
 import { type Commit, type GitRef, type Scope, oidSchema, scopeSchema } from "../shared/git.ts";
+import { formatRpcErrorMessage, isMissingWorkspaceDirectoryError } from "./action-error.ts";
 import { BranchPicker, CreateBranchDialog } from "./branch-dialogs.tsx";
 import { ChangeDetails, WorkingChangesDetails } from "./change-details.tsx";
 import { GitButton } from "./controls.tsx";
@@ -97,7 +98,7 @@ export function GitPanel({ workspaceId, host, tab, theme, layout: hostLayout }: 
     },
     onError: (error, action) => {
       const prefix = action.kind === "fetch" ? "Fetch 失败：" : action.kind === "switch" ? "切换失败：" : "创建失败：";
-      toast.error(`${prefix}${error.message}`);
+      toast.error(`${prefix}${formatRpcErrorMessage(error)}`);
     },
   });
 
@@ -205,6 +206,9 @@ export function GitPanel({ workspaceId, host, tab, theme, layout: hostLayout }: 
   }, []);
 
   const branch = snapshot?.branch ?? (snapshot?.head ? `HEAD ${snapshot.head.slice(0, 7)}` : "当前分支");
+  const missingDirectoryMessage = isMissingWorkspaceDirectoryError(history.error)
+    ? formatRpcErrorMessage(history.error)
+    : null;
   const previewRef = snapshot?.refs.find((ref) => ref.name === preview);
   const checkoutBlocked = workspace?.kind === "worktree" || snapshot?.mainCheckout === false
     ? checkoutBlockedByWorktree
@@ -544,14 +548,56 @@ export function GitPanel({ workspaceId, host, tab, theme, layout: hostLayout }: 
       style={{ flex: 1, backgroundColor: colors.surface0 }}
       onLayout={({ nativeEvent: { layout } }) => {
         const shown = layout.width > 0 && layout.height > 0;
-        if (isGit && shown && visible === false) void refresh();
+        if (isGit && !missingDirectoryMessage && shown && visible === false) void refresh();
         setVisible(shown);
         if (shown) setWidth(layout.width);
       }}
     >
-      {isGit && visible && <GitAutoRefresh key={`${host.id}:${workspaceId}`} workspaceId={workspaceId} refresh={refresh} />}
-      {isGit && <GitActionsPanel key={`${host.id}:${workspaceId}`} hostId={host.id} workspaceId={workspaceId}
-        colors={colors} onChange={refresh} />}
+      {isGit && visible && !missingDirectoryMessage && (
+        <GitAutoRefresh key={`${host.id}:${workspaceId}`} workspaceId={workspaceId} refresh={refresh} />
+      )}
+      {missingDirectoryMessage ? (
+        <View style={{ padding: 14, gap: 10 }}>
+          <View
+            accessibilityRole="alert"
+            style={{
+              gap: 8,
+              padding: 12,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: withAlpha(colors.statusDanger, 0.4),
+              backgroundColor: withAlpha(colors.statusDanger, 0.08),
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Icon name="AlertCircle" size={15} color={colors.statusDanger} />
+              <Text style={{ color: colors.statusDanger, fontSize: 13, fontWeight: "600" }}>
+                工作区目录不存在
+              </Text>
+            </View>
+            <Text selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 18 }}>
+              {missingDirectoryMessage}
+            </Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11.5, lineHeight: 17 }}>
+              若该工作区任务已完成，可直接归档工作区；如果已重新创建或恢复目录，可点击下方按钮重新检测。
+            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 2 }}>
+              <GitButton
+                colors={colors}
+                compact
+                icon="RefreshCw"
+                label={history.isFetching ? "检测中…" : "重新检测"}
+                loading={history.isFetching}
+                disabled={history.isFetching}
+                onPress={refresh}
+              />
+            </View>
+          </View>
+        </View>
+      ) : (
+        <>
+          {isGit && <GitActionsPanel key={`${host.id}:${workspaceId}`} hostId={host.id} workspaceId={workspaceId}
+            colors={colors} onChange={refresh} />}
       {/* Compact single-row VS Code Git Graph toolbar */}
       <View
         style={{
@@ -835,36 +881,38 @@ export function GitPanel({ workspaceId, host, tab, theme, layout: hostLayout }: 
         )}
         {history.error && (
           <Text accessibilityRole="alert" style={{ color: colors.statusDanger, fontSize: 12 }}>
-            {history.error.message}
+            {formatRpcErrorMessage(history.error)}
           </Text>
         )}
       </View>
 
       {/* Main Graph Table + Optional Docked Bottom Details Split */}
-      {isGit ? (
-        <View style={{ flex: 1, minHeight: 0 }}>
-          <View style={{ flex: 1, minHeight: 0 }}>
-            <TableHeader layout={columnLayout} colors={colors} onResize={handleColumnResize} />
-            {list}
-          </View>
-          {selected && detailsPosition === "docked" && (
-            <View
-              style={{
-                height: "45%",
-                minHeight: 210,
-                backgroundColor: colors.surface1,
-                borderTopWidth: 2,
-                borderColor: colors.border,
-              }}
-            >
-              <ScrollView>{renderDetailsBody(selected)}</ScrollView>
+          {isGit ? (
+            <View style={{ flex: 1, minHeight: 0 }}>
+              <View style={{ flex: 1, minHeight: 0 }}>
+                <TableHeader layout={columnLayout} colors={colors} onResize={handleColumnResize} />
+                {list}
+              </View>
+              {selected && detailsPosition === "docked" && (
+                <View
+                  style={{
+                    height: "45%",
+                    minHeight: 210,
+                    backgroundColor: colors.surface1,
+                    borderTopWidth: 2,
+                    borderColor: colors.border,
+                  }}
+                >
+                  <ScrollView>{renderDetailsBody(selected)}</ScrollView>
+                </View>
+              )}
             </View>
+          ) : (
+            <Text style={{ color: colors.foregroundMuted, fontSize: 12, padding: 14 }}>
+              此工作区没有可用的 Git 仓库。
+            </Text>
           )}
-        </View>
-      ) : (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12, padding: 14 }}>
-          此工作区没有可用的 Git 仓库。
-        </Text>
+        </>
       )}
 
       {/* Desktop floating right-click context menu */}
@@ -912,7 +960,7 @@ export function GitPanel({ workspaceId, host, tab, theme, layout: hostLayout }: 
         busy={mutation.isPending}
         snapshot={snapshot}
         isolated={workspace?.kind === "worktree"}
-        error={actionKind === "switch" && mutation.isError ? mutation.error.message : undefined}
+        error={actionKind === "switch" && mutation.isError ? formatRpcErrorMessage(mutation.error) : undefined}
         preview={preview}
         onPreview={(ref) => {
           setState({ ...state, preview: ref.name });
@@ -925,7 +973,7 @@ export function GitPanel({ workspaceId, host, tab, theme, layout: hostLayout }: 
         colors={colors}
         busy={mutation.isPending}
         draft={branchDraft}
-        error={actionKind === "create" && mutation.isError ? mutation.error.message : undefined}
+        error={actionKind === "create" && mutation.isError ? formatRpcErrorMessage(mutation.error) : undefined}
         onRename={(name) => setBranchDraft((current) => current && { ...current, name })}
         onSubmit={(name, from) => mutation.mutate({ kind: "create", name, from })}
         close={() => !mutation.isPending && setBranchDraft(null)}

@@ -1,8 +1,9 @@
 import { execFile, spawn, type ExecFileException } from "node:child_process";
 import { constants } from "node:fs";
-import { access, realpath } from "node:fs/promises";
+import { access, realpath, stat } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { missingWorkspaceDirectoryPrefix } from "../shared/git.ts";
 
 export const gitOutputLimit = 16 * 1024 * 1024;
 const defaultTimeout = 20_000;
@@ -33,10 +34,24 @@ export function gitEnvironment(options?: { preserveLocale?: boolean }): NodeJS.P
   return env;
 }
 
+async function directoryExists(directory: string): Promise<boolean> {
+  try {
+    return (await stat(directory)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 export async function workspaceCheckout(paseo: PluginHandlerContext["paseo"], id: string) {
   const workspace = await paseo.workspaces.ref(id).refresh();
   if (workspace?.projectKind !== "git" || !workspace.workspaceDirectory) {
     throw new Error("此工作区没有可用的 Git 仓库。");
+  }
+  if (!await directoryExists(workspace.workspaceDirectory)) {
+    const reason = workspace.workspaceKind === "worktree"
+      ? "该 worktree 目录可能已被删除或清理"
+      : "该工作区目录可能已被移动或删除";
+    throw new Error(`${missingWorkspaceDirectoryPrefix}（${reason}）：${workspace.workspaceDirectory}`);
   }
   const root = await git(workspace.workspaceDirectory, ["rev-parse", "--show-toplevel"]);
   return { cwd: root.replace(/\r?\n$/, ""), isolated: workspace.workspaceKind === "worktree" };
@@ -116,7 +131,13 @@ function truncateFailureOutput(text: string) {
   return `${head}\n\n…（已省略中间 ${omitted} 个字符）…\n\n${tail}`;
 }
 
-export function formatGitFailure(error: ExecFileException, stdout: string, stderr: string, timeoutMs: number) {
+export function formatGitFailure(
+  error: ExecFileException,
+  stdout: string,
+  stderr: string,
+  timeoutMs: number,
+  options?: { cwd?: string; cwdExists?: boolean },
+) {
   const combined = combineGitOutput(stdout, stderr);
   const timedOut = Boolean(error.killed && error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
   if (timedOut) {
@@ -126,6 +147,16 @@ export function formatGitFailure(error: ExecFileException, stdout: string, stder
     return `${summary}\n${tail}`;
   }
   if (combined) return truncateFailureOutput(combined);
+  if (error.code === "ENOENT") {
+    if (options?.cwdExists === false) {
+      return options.cwd
+        ? `${missingWorkspaceDirectoryPrefix}（可能已被删除或清理）：${options.cwd}`
+        : `${missingWorkspaceDirectoryPrefix}（可能已被删除或清理）。`;
+    }
+    if (options?.cwdExists === true) {
+      return "未找到 git 可执行文件，请检查 Git 是否已安装并位于 PATH 中。";
+    }
+  }
   return error.message;
 }
 
@@ -171,11 +202,18 @@ export function git(
     }, (error, stdout, stderr) => {
       if (error) {
         const timedOut = Boolean(error.killed && error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
-        const wrapped: GitError = Object.assign(
-          new Error(formatGitFailure(error, stdout, stderr, timeout)),
-          { stdout, stderr, timedOut },
-        );
-        reject(wrapped);
+        const finish = (cwdExists?: boolean) => {
+          const wrapped: GitError = Object.assign(
+            new Error(formatGitFailure(error, stdout, stderr, timeout, { cwd, cwdExists })),
+            { stdout, stderr, timedOut },
+          );
+          reject(wrapped);
+        };
+        if (error.code === "ENOENT") {
+          void directoryExists(cwd).then(finish, () => finish(false));
+        } else {
+          finish();
+        }
       } else {
         resolvePromise(stdout);
       }
@@ -208,7 +246,14 @@ async function* gitChunks(cwd: string, args: string[], stdin?: string) {
     if (!child.stdout.readableEnded) child.stdout.destroy();
     const code = await closed;
     clearTimeout(timer);
-    if (failure) throw failure;
+    if (failure) {
+      const errno = failure as NodeJS.ErrnoException;
+      if (errno.code === "ENOENT") {
+        const cwdExists = await directoryExists(cwd);
+        throw new Error(formatGitFailure(errno, "", stderr, defaultTimeout, { cwd, cwdExists }));
+      }
+      throw failure;
+    }
     if (code !== 0 && !(cancelled && child.signalCode === "SIGKILL")) {
       throw new Error(stderr.trim() || "Git 命令执行失败。");
     }

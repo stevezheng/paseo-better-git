@@ -1,3 +1,5 @@
+import { missingWorkspaceDirectoryPrefix } from "../shared/git.ts";
+
 export class GitActionError extends Error {
   readonly canRetryNoVerify: boolean;
   readonly timedOut: boolean;
@@ -8,6 +10,22 @@ export class GitActionError extends Error {
     this.canRetryNoVerify = Boolean(options?.canRetryNoVerify);
     this.timedOut = Boolean(options?.timedOut);
   }
+}
+
+const rpcPrefixPattern = /^Request failed:\s*/;
+const rpcMetaSuffixPattern = /\s+requestType=\S+(?:\s+code=\S+)?$/;
+
+export function formatRpcErrorMessage(error: unknown): string {
+  const raw = error && typeof error === "object" && "userMessage" in error && typeof error.userMessage === "string"
+    ? error.userMessage
+    : error instanceof Error
+      ? error.message
+      : String(error);
+  return raw.replace(rpcPrefixPattern, "").replace(rpcMetaSuffixPattern, "").trim() || raw.trim();
+}
+
+export function isMissingWorkspaceDirectoryError(error: unknown): boolean {
+  return Boolean(error) && formatRpcErrorMessage(error).startsWith(missingWorkspaceDirectoryPrefix);
 }
 
 export interface ActionErrorSummary {

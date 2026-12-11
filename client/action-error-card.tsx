@@ -2,7 +2,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
 import { Text, View } from "react-native";
-import { actionErrorTitle, GitActionError, summarizeActionError } from "./action-error.ts";
+import { actionErrorTitle, formatRpcErrorMessage, GitActionError, summarizeActionError } from "./action-error.ts";
 import { GitButton } from "./controls.tsx";
 import { withAlpha } from "./graph-helpers.ts";
 
@@ -31,7 +31,8 @@ export function ActionErrorCard({
     ? { canRetryNoVerify: error.canRetryNoVerify, timedOut: error.timedOut }
     : {};
   const title = actionErrorTitle(actionKind, meta);
-  const summary = useMemo(() => summarizeActionError(error.message), [error.message]);
+  const errorMessage = useMemo(() => formatRpcErrorMessage(error), [error]);
+  const summary = useMemo(() => summarizeActionError(errorMessage), [errorMessage]);
 
   useEffect(() => {
     setExpanded(false);
@@ -39,7 +40,7 @@ export function ActionErrorCard({
   }, [error]);
 
   const handleCopy = () => {
-    void copyText(error.message)
+    void copyText(errorMessage)
       .then(() => {
         setCopied(true);
         toast.show("已复制错误信息", { variant: "success", durationMs: 1800 });

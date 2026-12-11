@@ -6,6 +6,7 @@ export const oidSchema = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 export const scopeSchema = z.enum(["branch", "local", "all"]);
 export const workspaceIdSchema = z.string().min(1);
 export const gitPathSchema = z.string().min(1).refine((path) => !path.includes("\0"));
+export const missingWorkspaceDirectoryPrefix = "工作区目录不存在";
 
 const refSchema = z.object({
   name: z.string(),

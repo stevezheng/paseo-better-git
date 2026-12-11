@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PluginRpcContract } from "@getpaseo/plugin";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { actionErrorTitle, summarizeActionError } from "../client/action-error.ts";
+import {
+  actionErrorTitle, formatRpcErrorMessage, isMissingWorkspaceDirectoryError, summarizeActionError,
+} from "../client/action-error.ts";
 import { actionModelSettings, cancelCommitMessage, workspaceGitAction, workspaceGitActionResult } from "../shared/git-actions.ts";
 import { registerGitActions, runGitAction } from "./git-actions.ts";
 import {
@@ -15,7 +17,9 @@ import {
 } from "./git-ai.ts";
 import { actionPatch, commitIndex, readIndex, readRevisionState } from "./git-index.ts";
 import { activeMerge, inspectSync } from "./git-sync.ts";
-import { formatGitFailure, git, gitEnvironment, hasExecutableCommitHooks, type GitError } from "./git.ts";
+import {
+  formatGitFailure, git, gitEnvironment, gitPreview, hasExecutableCommitHooks, workspaceCheckout, type GitError,
+} from "./git.ts";
 
 async function fixture(context: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "better-git-actions-"));
@@ -661,4 +665,58 @@ test("formatGitFailure combines stdout/stderr and summarizeActionError surfaces 
   assert.equal(actionErrorTitle("commit", { canRetryNoVerify: true }), "提交被 Git Hook 拦截");
   assert.equal(actionErrorTitle("commit", { timedOut: true }), "提交超时");
   assert.equal(actionErrorTitle("finish", { canRetryNoVerify: true }), "合并提交被 Git Hook 拦截");
+});
+
+test("workspaceCheckout and git helpers turn missing directory ENOENT into clear Chinese errors", async (context) => {
+  const root = await mkdtemp(join(tmpdir(), "better-git-missing-"));
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const missingDir = join(root, "removed-worktree");
+
+  const mockPaseo = (workspaceKind: "worktree" | "local_checkout") => ({
+    workspaces: {
+      ref: () => ({
+        refresh: async () => ({
+          projectKind: "git",
+          workspaceDirectory: missingDir,
+          workspaceKind,
+        }),
+      }),
+    },
+  }) as unknown as PluginHandlerContext["paseo"];
+
+  await assert.rejects(
+    workspaceCheckout(mockPaseo("worktree"), "wks_missing"),
+    new RegExp(`工作区目录不存在（该 worktree 目录可能已被删除或清理）：${missingDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`),
+  );
+  await assert.rejects(
+    workspaceCheckout(mockPaseo("local_checkout"), "wks_missing"),
+    /工作区目录不存在（该工作区目录可能已被移动或删除）/,
+  );
+
+  await assert.rejects(git(missingDir, ["status"]), /工作区目录不存在（可能已被删除或清理）/);
+  await assert.rejects(gitPreview(missingDir, ["status"], 1024), /工作区目录不存在（可能已被删除或清理）/);
+
+  const enoent = Object.assign(new Error("spawn git ENOENT"), { code: "ENOENT" as const, killed: false });
+  assert.equal(
+    formatGitFailure(enoent, "", "", 20_000, { cwd: missingDir, cwdExists: false }),
+    `工作区目录不存在（可能已被删除或清理）：${missingDir}`,
+  );
+  assert.equal(
+    formatGitFailure(enoent, "", "", 20_000, { cwd: root, cwdExists: true }),
+    "未找到 git 可执行文件，请检查 Git 是否已安装并位于 PATH 中。",
+  );
+
+  const wrappedRpcError = new Error(
+    `Request failed: 工作区目录不存在（该 worktree 目录可能已被删除或清理）：${missingDir} requestType=plugin.rpc.invoke.request code=handler_error`,
+  );
+  assert.equal(
+    formatRpcErrorMessage(wrappedRpcError),
+    `工作区目录不存在（该 worktree 目录可能已被删除或清理）：${missingDir}`,
+  );
+  assert.equal(isMissingWorkspaceDirectoryError(wrappedRpcError), true);
+  assert.equal(isMissingWorkspaceDirectoryError(new Error("Request failed: 网络超时 requestType=plugin.rpc.invoke.request code=handler_error")), false);
+  assert.equal(
+    formatRpcErrorMessage(Object.assign(new Error("raw"), { userMessage: "Request failed: 自定义错误" })),
+    "自定义错误",
+  );
 });

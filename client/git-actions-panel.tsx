@@ -10,7 +10,7 @@ import {
   type SyncPlan,
 } from "../shared/git-actions.ts";
 import { branchAction } from "../shared/branch-actions.ts";
-import { GitActionError } from "./action-error.ts";
+import { formatRpcErrorMessage, GitActionError } from "./action-error.ts";
 import { ActionErrorCard } from "./action-error-card.tsx";
 import { CleanupReview } from "./cleanup-review.tsx";
 import { GitButton, IndeterminateProgressBar, InlineSection, SpinningIcon } from "./controls.tsx";
@@ -547,7 +547,11 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
     content: (
       <InlineSection colors={colors} title={patch.path} onClose={() => setPatch(undefined)}>
         {patchQuery.isFetching && <Text style={label}>正在读取差异…</Text>}
-        {patchQuery.error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{patchQuery.error.message}</Text>}
+        {patchQuery.error && (
+          <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>
+            {formatRpcErrorMessage(patchQuery.error)}
+          </Text>
+        )}
         {patchQuery.data && (
           <>
             {patchQuery.data.truncated && <Text style={label}>预览已截断</Text>}
@@ -837,7 +841,7 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
           {state?.busyGit && <Text style={label}>请先完成当前 Git 操作。</Text>}
           {currentStop && stopMessage.error && (
             <Text accessibilityRole="alert" style={{ ...label, color: colors.statusDanger }}>
-              中断请求失败：{stopMessage.error.message}
+              中断请求失败：{formatRpcErrorMessage(stopMessage.error)}
             </Text>
           )}
           {commitFeedback && feedback}
@@ -845,7 +849,7 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
       )}
       {status.error && (
         <Text selectable accessibilityRole="alert" style={{ color: colors.statusDanger }}>
-          {status.error.message}
+          {formatRpcErrorMessage(status.error)}
         </Text>
       )}
       {(expanded || state?.merge) && (

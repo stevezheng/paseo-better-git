@@ -1,6 +1,7 @@
 import { useSubscription } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { workingTreeWatch } from "../shared/working-tree-watch.ts";
+import { isMissingWorkspaceDirectoryError } from "./action-error.ts";
 
 const fallbackMs = 5_000;
 
@@ -38,16 +39,18 @@ export function GitAutoRefresh({ workspaceId, refresh }: {
     })();
   }, []);
 
-  const { status } = useSubscription(workingTreeWatch, { workspaceId, attempt }, requestRefresh);
+  const subscription = useSubscription(workingTreeWatch, { workspaceId, attempt }, requestRefresh);
+  const { status } = subscription;
+  const missingDirectory = status === "error" && isMissingWorkspaceDirectoryError(subscription.error);
 
   useEffect(() => {
-    if (status === "live") return;
+    if (status === "live" || missingDirectory) return;
     const timer = setInterval(() => {
       requestRefresh();
       if (status !== "connecting") setAttempt((value) => value + 1);
     }, fallbackMs);
     return () => clearInterval(timer);
-  }, [requestRefresh, status]);
+  }, [missingDirectory, requestRefresh, status]);
 
   return null;
 }
