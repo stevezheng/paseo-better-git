@@ -100,6 +100,45 @@ test("stages all changes for an AI draft when the index is empty", async (contex
   assert.deepEqual((await readIndex(cwd)).files, []);
 });
 
+test("returns the first complete commit draft while the agent is still running", { timeout: 3_000 }, async (context) => {
+  const { cwd } = await fixture(context);
+  await writeFile(join(cwd, "note.txt"), "hello\n");
+  const model = "grok/magpie-grok-4.7-build-fast";
+  const message = "feat: 添加说明";
+  const reply = "```json\n" + JSON.stringify({ message }) + "\n```";
+  let reads = 0;
+  let archived = false;
+  const paseo = {
+    providers: {
+      waitForReady: async () => ({ entries: [{
+        provider: "grok",
+        status: "ready",
+        models: [{ id: "magpie-grok-4.7-build-fast", label: "Grok" }],
+      }] }),
+    },
+    agents: {
+      create: async () => ({
+        waitForFinish: () => new Promise(() => {}),
+        timeline: {
+          refetch: async () => ({
+            entries: [
+              { item: { type: "reasoning", text: '{"message":"不应使用这条推理"}' } },
+              { item: { type: "assistant_message", text: ++reads === 1 ? '{"message":' : reply } },
+              { item: { type: "tool_call" } },
+            ],
+          }),
+        },
+        archive: async () => { archived = true; },
+      }),
+    },
+  } as unknown as GitPaseo;
+
+  const draft = await runGitAction(cwd, { kind: "message", model, revision: (await readIndex(cwd)).revision },
+    textGenerator(paseo, cwd));
+  assert.deepEqual(draft, { message });
+  assert.equal(archived, true);
+});
+
 test("cancels only the requested commit draft and allows another generation", { timeout: 5_000 }, async (context) => {
   const { cwd } = await fixture(context);
   await writeFile(join(cwd, "note.txt"), "hello\n");
@@ -128,6 +167,7 @@ test("cancels only the requested commit draft and allows another generation", { 
             enterWait();
             return firstResult;
           },
+          timeline: { refetch: async () => ({ entries: [] }) },
           archive: async () => { archived++; },
         };
       },
@@ -386,6 +426,7 @@ test("exposes thinking options, speed controls, migrates v1 settings, and forwar
   assert.deepEqual(receivedOptions, {
     thinkingOptionId: "low",
     speed: { key: "service_tier", value: "priority" },
+    acceptFirstDraft: true,
   });
 
   // actionModels, actionModelControls, and textGenerator integration with mock Paseo

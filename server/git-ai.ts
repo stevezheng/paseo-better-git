@@ -2,6 +2,7 @@ import { addAbortListener } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
@@ -17,6 +18,7 @@ export type ModelRunOptions = {
   thinkingOptionId?: string;
   speed?: SpeedOption;
   signal?: AbortSignal;
+  acceptFirstDraft?: boolean;
 };
 export type GenerateText = <Schema extends z.ZodType>(
   model: string, instruction: string, data: string, schema: Schema, options?: ModelRunOptions,
@@ -115,6 +117,33 @@ export async function actionModelControls(
   return { speedControl: null, defaultSpeed: null };
 }
 
+function parseModelResponse(text: string): unknown {
+  return JSON.parse(text.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, "$1"));
+}
+
+async function readFirstDraft<Schema extends z.ZodType>(
+  timeline: Awaited<ReturnType<GitPaseo["agents"]["create"]>>["timeline"],
+  schema: Schema,
+  signal: AbortSignal,
+): Promise<z.output<Schema>> {
+  for (;;) {
+    throwIfGenerationCancelled(signal);
+    const { entries } = await timeline.refetch({ direction: "tail", limit: 20 });
+    for (const { item } of entries) {
+      if (item.type !== "assistant_message") continue;
+      let response: unknown;
+      try {
+        response = parseModelResponse(item.text);
+      } catch {
+        continue;
+      }
+      const draft = schema.safeParse(response);
+      if (draft.success) return draft.data;
+    }
+    await delay(500, undefined, { signal });
+  }
+}
+
 export function textGenerator(paseo: GitPaseo, cwd: string): GenerateText {
   return async (model, instruction, data, schema, runOptions) => {
     const signal = runOptions?.signal;
@@ -156,22 +185,29 @@ export function textGenerator(paseo: GitPaseo, cwd: string): GenerateText {
         prompt: `${instruction}\nRespond with a JSON object.\n\n${data}`,
       });
       let abortListener: ReturnType<typeof addAbortListener> | undefined;
+      const draftReader = runOptions?.acceptFirstDraft ? new AbortController() : undefined;
       try {
         throwIfGenerationCancelled(signal);
-        const finished = agent.waitForFinish(90_000);
-        const result = signal ? await Promise.race([
-          finished,
-          new Promise<never>((_, reject) => {
-            abortListener = addAbortListener(signal, () => reject(commitMessageCancelled));
-          }),
-        ]) : await finished;
-        throwIfGenerationCancelled(signal);
-        if (result.status !== "idle" || !result.lastMessage) {
-          throw new Error(result.error ?? "模型没有返回结果，请重试或切换模型。");
+        const finished = agent.waitForFinish(90_000).then((result) => {
+          if (result.status !== "idle" || !result.lastMessage) {
+            throw new Error(result.error ?? "模型没有返回结果，请重试或切换模型。");
+          }
+          return schema.parse(parseModelResponse(result.lastMessage));
+        });
+        const responses = [finished];
+        if (draftReader) {
+          responses.push(readFirstDraft(agent.timeline, schema, draftReader.signal).catch(() => finished));
         }
-        const response = result.lastMessage.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/i, "$1");
-        return schema.parse(JSON.parse(response));
+        if (signal) {
+          responses.push(new Promise<never>((_, reject) => {
+            abortListener = addAbortListener(signal, () => reject(commitMessageCancelled));
+          }));
+        }
+        const response = await Promise.race(responses);
+        throwIfGenerationCancelled(signal);
+        return response;
       } finally {
+        draftReader?.abort();
         abortListener?.[Symbol.dispose]();
         await agent.archive().catch((error: unknown) => {
           if (signal?.aborted) throw error;
@@ -209,10 +245,10 @@ export async function draftCommitMessage(
   if (!paths.length) throw new Error("当前没有可提交的改动。");
   throwIfGenerationCancelled(runOptions?.signal);
   const patch = await gitPreview(cwd, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color"], maxPromptChars);
-  const { message } = await generate(model, "Write a concise Simplified Chinese Conventional Commit message describing the staged diff. Return {\"message\": \"…\"}.",
+  const { message } = await generate(model, "Write a concise Simplified Chinese Conventional Commit message from the supplied staged diff only. Do not use tools. Return {\"message\": \"…\"} and end the turn immediately.",
     JSON.stringify({ paths, diff: patch.text, truncated: patch.truncated }),
     messageSchema,
-    runOptions);
+    { ...runOptions, acceptFirstDraft: true });
   requireRevision((await readIndex(cwd)).revision, index.revision);
   return { message };
 }
