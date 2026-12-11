@@ -2,11 +2,27 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, readFile, writeFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
-import { git, gitPreview } from "./git.ts";
+import { commitConfigArgs, commitTimeout, git, gitPreview, tagCommitFailure } from "./git.ts";
 
 const unmergedCodes = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
 const operationFiles = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"];
 const patchLimit = 32_000;
+const stagedRawArgs = [
+  "--no-optional-locks", "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "-z",
+  "--ignore-submodules=none",
+];
+const unmergedArgs = ["--no-optional-locks", "ls-files", "--unmerged", "-z"];
+
+function computeRevision(branch: string | null, head: string | null, index: string, unmerged: string) {
+  return createHash("sha256").update(JSON.stringify([branch, head, index, unmerged])).digest("hex");
+}
+
+function readBusyGit(gitDir: string) {
+  return Promise.all(operationFiles.map((name) => lstat(join(gitDir, name)).then(() => true, (error) => {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }))).then((operations) => operations.some(Boolean));
+}
 
 export async function optionalFile(path: string) {
   return readFile(path, "utf8").catch((error) => {
@@ -24,19 +40,27 @@ export async function checkoutIdentity(cwd: string) {
   return { branch, head, gitDir };
 }
 
+export async function readRevisionState(cwd: string) {
+  const identity = await checkoutIdentity(cwd);
+  const [index, unmerged, busyGit] = await Promise.all([
+    git(cwd, stagedRawArgs),
+    git(cwd, unmergedArgs),
+    readBusyGit(identity.gitDir),
+  ]);
+  const revision = computeRevision(identity.branch, identity.head, index, unmerged);
+  return { ...identity, index, unmerged, revision, busyGit };
+}
+
 export async function readIndex(cwd: string) {
   const identity = await checkoutIdentity(cwd);
-  const [status, index, unmerged, operations] = await Promise.all([
+  const [status, index, unmerged, busyGit] = await Promise.all([
     git(cwd, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
       "--ignore-submodules=none"]),
-    git(cwd, ["diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "-z", "--ignore-submodules=none"]),
-    git(cwd, ["ls-files", "--unmerged", "-z"]),
-    Promise.all(operationFiles.map((name) => lstat(join(identity.gitDir, name)).then(() => true, (error) => {
-      if (error.code === "ENOENT") return false;
-      throw error;
-    }))),
+    git(cwd, stagedRawArgs),
+    git(cwd, unmergedArgs),
+    readBusyGit(identity.gitDir),
   ]);
-  const revision = createHash("sha256").update(JSON.stringify([identity.branch, identity.head, index, unmerged])).digest("hex");
+  const revision = computeRevision(identity.branch, identity.head, index, unmerged);
   const files = status.split("\0").filter(Boolean).map((record) => {
     const code = record.slice(0, 2);
     const conflict = unmergedCodes.has(code);
@@ -47,7 +71,7 @@ export async function readIndex(cwd: string) {
       conflict,
     };
   });
-  return { ...identity, revision, files, busyGit: operations.some(Boolean) };
+  return { ...identity, revision, files, busyGit };
 }
 
 export function requireRevision(current: string, expected: string) {
@@ -142,13 +166,32 @@ export async function applyCleanup(
   return { notice: `${parts.join("，")}。` };
 }
 
-export async function commitIndex(cwd: string, revision: string, message: string) {
-  const index = await readIndex(cwd);
-  requireRevision(index.revision, revision);
-  if (index.busyGit || !index.branch || !index.files.some((file) => file.staged)) {
+export async function commitIndex(
+  cwd: string,
+  revision: string,
+  message: string,
+  options?: { timeout?: number; noVerify?: boolean },
+) {
+  const state = await readRevisionState(cwd);
+  requireRevision(state.revision, revision);
+  if (state.busyGit || !state.branch || state.unmerged.length > 0 || state.index.length === 0) {
     throw new Error("请在当前分支暂存改动，或先完成当前 Git 操作。");
   }
-  await git(cwd, ["commit", "--file=-"], { stdin: message });
+  const args = [
+    ...commitConfigArgs,
+    "commit",
+    ...(options?.noVerify ? ["--no-verify"] : []),
+    "--file=-",
+  ];
+  try {
+    await git(cwd, args, {
+      stdin: message,
+      timeout: options?.timeout ?? commitTimeout,
+      preserveLocale: true,
+    });
+  } catch (error) {
+    await tagCommitFailure(cwd, error, options?.noVerify);
+  }
 }
 
 export async function checkoutFile(cwd: string, path: string) {

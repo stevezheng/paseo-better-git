@@ -1,4 +1,4 @@
-Better Git adds a Git panel to Paseo workspaces and the Explorer. It displays uncommitted changes, branch lists, and commit graphs, and lets you inspect per-file diffs, compare commits, manage branches, sync with remotes, and use AI models to draft commit messages, flag files to clean up before committing, and assist with merge conflict resolution.
+Better Git adds a Git panel inspired by VS Code's Git Graph extension to Paseo workspaces and the Explorer. It displays uncommitted changes, branch lists, and commit graphs, and lets you inspect per-file diffs, compare commits, manage branches, sync with remotes, and use AI models to draft commit messages, flag files to clean up before committing, and assist with merge conflict resolution.
 
 When opened, the panel reads Git history and working-tree state from the workspace's daemon host and watches workspace files and Git metadata to refresh automatically. AI actions run through a temporary background Paseo agent using the model you choose on that host, then archive the temporary agent when finished.
 

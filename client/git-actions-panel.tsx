@@ -10,6 +10,8 @@ import {
   type SyncPlan,
 } from "../shared/git-actions.ts";
 import { branchAction } from "../shared/branch-actions.ts";
+import { GitActionError } from "./action-error.ts";
+import { ActionErrorCard } from "./action-error-card.tsx";
 import { CleanupReview } from "./cleanup-review.tsx";
 import { GitButton, IndeterminateProgressBar, InlineSection, SpinningIcon } from "./controls.tsx";
 import {
@@ -296,6 +298,7 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
   const [plan, setPlan] = useState<SyncPlan>();
   const [patch, setPatch] = useState<PatchTarget>();
   const [confirmAbort, setConfirmAbort] = useState(false);
+  const [skipHooks, setSkipHooks] = useState(false);
 
   const stateKey = gitActionsKey(hostId, workspaceId);
   const status = useQuery({ queryKey: stateKey, queryFn: () => read({ workspaceId }), retry: false });
@@ -344,12 +347,17 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
       const { id } = await start({ workspaceId, action });
       if (action.kind === "message") setMessageJobId(id);
       try {
-        for (;;) {
+        for (let attempt = 0; ; attempt++) {
           const job = await result({ workspaceId, id });
           if (job.status === "done") return job.result;
           if (job.status === "cancelled") return { notice: "已中断生成提交说明。" };
-          if (job.status === "error") throw new Error(job.error);
-          await new Promise((resolve) => setTimeout(resolve, 550));
+          if (job.status === "error") {
+            throw new GitActionError(job.error, {
+              canRetryNoVerify: job.canRetryNoVerify,
+              timedOut: job.timedOut,
+            });
+          }
+          await new Promise((resolve) => setTimeout(resolve, attempt < 4 ? 150 : 550));
         }
       } finally {
         if (action.kind === "message") setMessageJobId(undefined);
@@ -357,7 +365,10 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
     },
     onSuccess: (data, action) => {
       if (data.message) setMessage(data.message);
-      if (action.kind === "commit") setMessage("");
+      if (action.kind === "commit") {
+        setMessage("");
+        setSkipHooks(false);
+      }
       if (data.plan) setPlan(data.plan);
       if (data.cleanup) setCleanupReport(data.cleanup);
       if (action.kind === "apply-cleanup") setCleanupReport(undefined);
@@ -475,17 +486,44 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
     Platform.OS === "web"
       ? ({ outlineStyle: "none", outlineWidth: 0, outlineColor: "transparent" } as unknown as TextStyle)
       : undefined;
-  const feedbackText = !busy && (mutation.error?.message ?? mutation.data?.notice);
-  const feedback = feedbackText ? (
-    <Text accessibilityRole={mutation.isError ? "alert" : undefined} accessibilityLiveRegion="polite"
-      style={mutation.isError ? { ...label, color: colors.statusDanger } : label}>
-      {feedbackText}
-    </Text>
-  ) : null;
   const feedbackKind = mutation.variables?.kind;
   const syncFeedback = feedbackKind === "fetch" || feedbackKind === "inspect" || feedbackKind === "sync" ||
     feedbackKind === "merge" || feedbackKind === "resolve" || feedbackKind === "finish" || feedbackKind === "abort";
   const commitFeedback = feedbackKind === "commit" || feedbackKind === "message";
+  const canRetryNoVerify = Boolean(
+    !busy
+    && mutation.error instanceof GitActionError
+    && mutation.error.canRetryNoVerify
+    && state
+    && (
+      (feedbackKind === "commit" && commitReady && message.trim())
+      || (feedbackKind === "finish" && state.merge && !conflicts.length && !unstaged.length)
+    ),
+  );
+  const retryNoVerify = canRetryNoVerify
+    ? () => {
+        if (!state) return;
+        if (feedbackKind === "commit" && message.trim()) {
+          mutation.mutate({ kind: "commit", revision: state.revision, message, noVerify: true });
+        } else if (feedbackKind === "finish") {
+          mutation.mutate({ kind: "finish", revision: state.revision, noVerify: true });
+        }
+      }
+    : undefined;
+  const feedback = !busy && mutation.error ? (
+    <ActionErrorCard
+      colors={colors}
+      error={mutation.error}
+      actionKind={feedbackKind}
+      busy={busy}
+      onClose={() => mutation.reset()}
+      onRetryNoVerify={retryNoVerify}
+    />
+  ) : !busy && mutation.data?.notice ? (
+    <Text accessibilityLiveRegion="polite" style={label}>
+      {mutation.data.notice}
+    </Text>
+  ) : null;
   const picker = modelPicker && (
     <ModelPicker
       hostId={hostId}
@@ -745,12 +783,57 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
               committing
                 ? "提交中…"
                 : staged.length
-                  ? `提交已暂存的改动 · ${staged.length} 个文件`
+                  ? skipHooks && state?.hasCommitHooks
+                    ? `提交已暂存的改动（跳过 Hook）· ${staged.length} 个文件`
+                    : `提交已暂存的改动 · ${staged.length} 个文件`
                   : "提交 · 先暂存改动"
             }
             disabled={busy || !commitReady || !message.trim()}
-            onPress={() => state && mutation.mutate({ kind: "commit", revision: state.revision, message })}
+            onPress={() => state && mutation.mutate({
+              kind: "commit",
+              revision: state.revision,
+              message,
+              ...(skipHooks && state.hasCommitHooks ? { noVerify: true } : {}),
+            })}
           />
+          {state?.hasCommitHooks && (
+            <Pressable
+              accessibilityRole="checkbox"
+              accessibilityLabel="跳过 Git Hook（--no-verify）"
+              accessibilityState={{ checked: skipHooks, disabled: busy }}
+              disabled={busy}
+              onPress={() => setSkipHooks((current) => !current)}
+              style={(pressState) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                alignSelf: "flex-start",
+                gap: 6,
+                paddingHorizontal: 4,
+                paddingVertical: 2,
+                borderRadius: 4,
+                opacity: busy ? 0.42 : 1,
+                backgroundColor: "hovered" in pressState && pressState.hovered ? colors.surface2 : "transparent",
+              })}
+            >
+              <View
+                style={{
+                  width: 13,
+                  height: 13,
+                  borderRadius: 3,
+                  borderWidth: 1,
+                  borderColor: skipHooks ? colors.statusWarning : colors.border,
+                  backgroundColor: skipHooks ? withAlpha(colors.statusWarning, 0.2) : colors.surface0,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                {skipHooks && <Icon name="Check" size={9} color={colors.statusWarning} />}
+              </View>
+              <Text style={{ fontSize: 11.5, color: skipHooks ? colors.statusWarning : colors.foregroundMuted }}>
+                跳过 Git Hook（--no-verify）
+              </Text>
+            </Pressable>
+          )}
           {state?.busyGit && <Text style={label}>请先完成当前 Git 操作。</Text>}
           {currentStop && stopMessage.error && (
             <Text accessibilityRole="alert" style={{ ...label, color: colors.statusDanger }}>
@@ -760,7 +843,11 @@ export function GitActionsPanel({ hostId, workspaceId, colors, onChange }: {
           {commitFeedback && feedback}
         </>
       )}
-      {status.error && <Text accessibilityRole="alert" style={{ color: colors.statusDanger }}>{status.error.message}</Text>}
+      {status.error && (
+        <Text selectable accessibilityRole="alert" style={{ color: colors.statusDanger }}>
+          {status.error.message}
+        </Text>
+      )}
       {(expanded || state?.merge) && (
         <View style={{ gap: 6 }}>
           {!state?.merge && state && state.files.length > 0 && !conflicts.length && (

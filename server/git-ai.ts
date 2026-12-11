@@ -10,7 +10,7 @@ import {
   type CleanupReport, type CleanupSuggestion, type GitActionModel, type SpeedControl, type SpeedOption,
 } from "../shared/git-actions.ts";
 import { git, gitPreview } from "./git.ts";
-import { checkoutFile, optionalFile, readCheckoutPreview, readIndex, requireRevision } from "./git-index.ts";
+import { checkoutFile, optionalFile, readCheckoutPreview, readIndex, readRevisionState, requireRevision } from "./git-index.ts";
 import { activeMerge } from "./git-sync.ts";
 
 export type GitPaseo = PluginHandlerContext["paseo"];
@@ -235,7 +235,7 @@ export async function draftCommitMessage(
   if (!index.files.length) throw new Error("当前没有可提交的改动。");
   if (!index.files.some((file) => file.staged)) {
     const { branch, head } = index;
-    await git(cwd, ["add", "--all"]);
+    await git(cwd, ["add", "--all"], { timeout: 60_000 });
     index = await readIndex(cwd);
     if (index.branch !== branch || index.head !== head || index.busyGit) {
       throw new Error("当前分支或 Git 状态已变化，请刷新后重试。");
@@ -249,7 +249,7 @@ export async function draftCommitMessage(
     JSON.stringify({ paths, diff: patch.text, truncated: patch.truncated }),
     messageSchema,
     { ...runOptions, acceptFirstDraft: true });
-  requireRevision((await readIndex(cwd)).revision, index.revision);
+  requireRevision((await readRevisionState(cwd)).revision, index.revision);
   return { message };
 }
 

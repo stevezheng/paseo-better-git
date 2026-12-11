@@ -1,7 +1,7 @@
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { syncPlanSchema, type SyncPlan } from "../shared/git-actions.ts";
-import { git } from "./git.ts";
+import { commitConfigArgs, commitTimeout, git, tagCommitFailure } from "./git.ts";
 import { checkoutIdentity, optionalFile, readIndex, requireRevision } from "./git-index.ts";
 
 const mergeRecord = "better-git-merge.json";
@@ -87,8 +87,8 @@ export async function executeSync(cwd: string, plan: SyncPlan) {
   return { notice: "已推送当前分支。" };
 }
 
-export async function activeMerge(cwd: string) {
-  const { gitDir, branch, head } = await checkoutIdentity(cwd);
+export async function activeMerge(cwd: string, identity?: Awaited<ReturnType<typeof checkoutIdentity>>) {
+  const { gitDir, branch, head } = identity ?? await checkoutIdentity(cwd);
   const entry = await optionalFile(join(gitDir, mergeRecord));
   if (!entry) return null;
   const tip = await optionalFile(join(gitDir, "MERGE_HEAD"));
@@ -116,10 +116,10 @@ export async function startMerge(cwd: string, plan: SyncPlan) {
   }
 }
 
-export async function finishMerge(cwd: string, revision: string, finish: boolean) {
+export async function finishMerge(cwd: string, revision: string, finish: boolean, options?: { noVerify?: boolean }) {
   const index = await readIndex(cwd);
   requireRevision(index.revision, revision);
-  const plan = await activeMerge(cwd);
+  const plan = await activeMerge(cwd, index);
   if (!plan) throw new Error("该合并已结束或当前分支已变化。");
   if (!finish) {
     await git(cwd, ["merge", "--abort"]);
@@ -129,13 +129,18 @@ export async function finishMerge(cwd: string, revision: string, finish: boolean
   if (index.files.some((file) => file.conflict || file.unstaged)) {
     throw new Error("请先解决剩余冲突，并暂存所有准备合并的改动。");
   }
-  await git(cwd, ["diff", "--cached", "--check"]);
-  await git(cwd, ["commit", "--no-edit"]);
+  await git(cwd, ["--no-optional-locks", "diff", "--cached", "--check"]);
+  const commitArgs = [...commitConfigArgs, "commit", ...(options?.noVerify ? ["--no-verify"] : []), "--no-edit"];
+  try {
+    await git(cwd, commitArgs, { timeout: commitTimeout, preserveLocale: true });
+  } catch (error) {
+    await tagCommitFailure(cwd, error, options?.noVerify);
+  }
   await rm(join(index.gitDir, mergeRecord), { force: true });
-  if (plan.kind === "pull") return { notice: "已完成合并。" };
+  if (plan.kind === "pull") return { notice: options?.noVerify ? "已跳过 Hook 并完成合并。" : "已完成合并。" };
   try {
     await pushBranch(cwd, plan);
-    return { notice: "已完成合并并推送。" };
+    return { notice: options?.noVerify ? "已跳过 Hook 完成合并并推送。" : "已完成合并并推送。" };
   } catch (error) {
     throw new Error(`本地合并已提交，推送失败。${error instanceof Error ? error.message : String(error)}`);
   }

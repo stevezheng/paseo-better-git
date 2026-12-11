@@ -1,18 +1,36 @@
-import { execFile, spawn } from "node:child_process";
-import { realpath } from "node:fs/promises";
-import { relative } from "node:path";
+import { execFile, spawn, type ExecFileException } from "node:child_process";
+import { constants } from "node:fs";
+import { access, realpath } from "node:fs/promises";
+import { join, relative, resolve } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 
 export const gitOutputLimit = 16 * 1024 * 1024;
 const defaultTimeout = 20_000;
+export const commitTimeout = 120_000;
+export const commitConfigArgs = ["-c", "gc.auto=0", "-c", "maintenance.auto=0"];
+const failureOutputLimit = 16_000;
+const failureHeadLimit = 2_000;
+const failureTailLimit = 13_500;
+const timeoutTailLimit = 1_500;
+const commitHookNames = ["pre-commit", "commit-msg"] as const;
 
-function gitEnvironment() {
-  return {
+export type GitError = Error & {
+  stdout?: string;
+  stderr?: string;
+  timedOut?: boolean;
+  canRetryNoVerify?: boolean;
+};
+
+export function gitEnvironment(options?: { preserveLocale?: boolean }): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_NO_LAZY_FETCH: "1",
     GIT_TERMINAL_PROMPT: "0",
-    LC_ALL: "C",
   };
+  if (!options?.preserveLocale) {
+    env.LC_ALL = "C";
+  }
+  return env;
 }
 
 export async function workspaceCheckout(paseo: PluginHandlerContext["paseo"], id: string) {
@@ -67,18 +85,99 @@ export async function readWorktrees(cwd: string) {
   return { mainCheckout, occupied };
 }
 
-export function git(cwd: string, args: string[], options?: { stdin?: string; timeout?: number }) {
-  return new Promise<string>((resolve, reject) => {
+const ansiPattern = /\u001B(?:\][^\u0007\u001B]*(?:\u0007|\u001B\\)|\[[0-?]*[ -/]*[@-~])/g;
+
+function cleanTerminalOutput(text: string) {
+  return text
+    .replace(ansiPattern, "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => (line.includes("\r") ? line.split("\r").filter(Boolean).at(-1) ?? "" : line))
+    .join("\n")
+    .trim();
+}
+
+function combineGitOutput(stdout: string, stderr: string) {
+  const errText = cleanTerminalOutput(stderr);
+  const outText = cleanTerminalOutput(stdout);
+  if (errText && outText) {
+    if (errText.includes(outText)) return errText;
+    if (outText.includes(errText)) return outText;
+    return `${errText}\n\n${outText}`;
+  }
+  return errText || outText;
+}
+
+function truncateFailureOutput(text: string) {
+  if (text.length <= failureOutputLimit) return text;
+  const omitted = text.length - failureHeadLimit - failureTailLimit;
+  const head = text.slice(0, failureHeadLimit).trimEnd();
+  const tail = text.slice(-failureTailLimit).trimStart();
+  return `${head}\n\n…（已省略中间 ${omitted} 个字符）…\n\n${tail}`;
+}
+
+export function formatGitFailure(error: ExecFileException, stdout: string, stderr: string, timeoutMs: number) {
+  const combined = combineGitOutput(stdout, stderr);
+  const timedOut = Boolean(error.killed && error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+  if (timedOut) {
+    const summary = `Git 操作超时（已超过 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒）。`;
+    if (!combined) return summary;
+    const tail = combined.length > timeoutTailLimit ? `…\n${combined.slice(-timeoutTailLimit).trimStart()}` : combined;
+    return `${summary}\n${tail}`;
+  }
+  if (combined) return truncateFailureOutput(combined);
+  return error.message;
+}
+
+export async function hasExecutableCommitHooks(cwd: string): Promise<boolean> {
+  try {
+    const rawHooksPath = (await git(cwd, ["rev-parse", "--git-path", "hooks"])).replace(/\r?\n$/, "");
+    if (!rawHooksPath) return false;
+    const hooksDir = resolve(cwd, rawHooksPath);
+    const checks = await Promise.all(
+      commitHookNames.map((name) => access(join(hooksDir, name), constants.X_OK).then(() => true, () => false)),
+    );
+    return checks.some(Boolean);
+  } catch {
+    return false;
+  }
+}
+
+const nonHookCommitErrorPattern =
+  /Author identity unknown|Please tell me who you are|Aborting commit due to empty commit message|unable to create '.*index\.lock'|nothing to commit/i;
+
+export async function tagCommitFailure(cwd: string, error: unknown, noVerify?: boolean): Promise<never> {
+  if (!noVerify && error instanceof Error) {
+    const gitError = error as GitError;
+    if (!nonHookCommitErrorPattern.test(gitError.message) && await hasExecutableCommitHooks(cwd)) {
+      gitError.canRetryNoVerify = true;
+    }
+  }
+  throw error;
+}
+
+export function git(
+  cwd: string,
+  args: string[],
+  options?: { stdin?: string; timeout?: number; preserveLocale?: boolean },
+) {
+  const timeout = options?.timeout ?? defaultTimeout;
+  return new Promise<string>((resolvePromise, reject) => {
     const child = execFile("git", args, {
       cwd,
-      env: gitEnvironment(),
+      env: gitEnvironment({ preserveLocale: options?.preserveLocale }),
       maxBuffer: gitOutputLimit,
-      timeout: options?.timeout ?? defaultTimeout,
+      timeout,
     }, (error, stdout, stderr) => {
       if (error) {
-        reject(Object.assign(new Error(stderr.trim() || (error.killed ? "Git 操作超时。" : error.message)), { stdout }));
+        const timedOut = Boolean(error.killed && error.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+        const wrapped: GitError = Object.assign(
+          new Error(formatGitFailure(error, stdout, stderr, timeout)),
+          { stdout, stderr, timedOut },
+        );
+        reject(wrapped);
       } else {
-        resolve(stdout);
+        resolvePromise(stdout);
       }
     });
     child.stdin?.on("error", () => {});

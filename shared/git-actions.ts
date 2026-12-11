@@ -117,6 +117,7 @@ export const gitActionsState = defineRpc({
     remotes: z.array(z.string()),
     upstream: z.string().nullable(),
     busyGit: z.boolean(),
+    hasCommitHooks: z.boolean().default(false),
     merge: syncPlanSchema.nullable(),
   }),
 });
@@ -187,13 +188,13 @@ export const gitActionSchema = z.discriminatedUnion("kind", [
     unstagePaths: z.array(filePath).max(2000),
     ignorePatterns: z.array(ignorePatternSchema).max(500),
   }),
-  z.object({ kind: z.literal("commit"), revision, message: z.string().trim().min(1).max(8000) }),
+  z.object({ kind: z.literal("commit"), revision, message: z.string().trim().min(1).max(8000), noVerify: z.boolean().optional() }),
   z.object({ kind: z.literal("message"), revision, ...modelRunFields }),
   z.object({ kind: z.literal("inspect"), operation: syncKind, remote: z.string().optional() }),
   z.object({ kind: z.literal("sync"), plan: syncPlanSchema }),
   z.object({ kind: z.literal("merge"), plan: syncPlanSchema, ...modelRunFields }),
   z.object({ kind: z.literal("resolve"), ...modelRunFields }),
-  z.object({ kind: z.literal("finish"), revision }),
+  z.object({ kind: z.literal("finish"), revision, noVerify: z.boolean().optional() }),
   z.object({ kind: z.literal("abort"), revision }),
 ]);
 export type GitAction = z.infer<typeof gitActionSchema>;
@@ -219,7 +220,12 @@ export const workspaceGitActionResult = defineRpc({
     z.object({ status: z.literal("pending") }),
     z.object({ status: z.literal("done"), result: actionResult }),
     z.object({ status: z.literal("cancelled") }),
-    z.object({ status: z.literal("error"), error: z.string() }),
+    z.object({
+      status: z.literal("error"),
+      error: z.string(),
+      canRetryNoVerify: z.boolean().optional(),
+      timedOut: z.boolean().optional(),
+    }),
   ]),
 });
 

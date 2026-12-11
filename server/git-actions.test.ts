@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -7,14 +7,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { PluginRpcContract } from "@getpaseo/plugin";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import { actionErrorTitle, summarizeActionError } from "../client/action-error.ts";
 import { actionModelSettings, cancelCommitMessage, workspaceGitAction, workspaceGitActionResult } from "../shared/git-actions.ts";
 import { registerGitActions, runGitAction } from "./git-actions.ts";
 import {
   actionModelControls, actionModels, textGenerator, type GenerateText, type GitPaseo,
 } from "./git-ai.ts";
-import { actionPatch, readIndex } from "./git-index.ts";
+import { actionPatch, commitIndex, readIndex, readRevisionState } from "./git-index.ts";
 import { activeMerge, inspectSync } from "./git-sync.ts";
-import { git } from "./git.ts";
+import { formatGitFailure, git, gitEnvironment, hasExecutableCommitHooks, type GitError } from "./git.ts";
 
 async function fixture(context: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "better-git-actions-"));
@@ -536,4 +537,128 @@ test("exposes thinking options, speed controls, migrates v1 settings, and forwar
   });
   assert.equal("thinkingOptionId" in createdConfigs[1], false);
   assert.equal("options" in createdConfigs[1], false);
+});
+
+test("commit surfaces hook stdout failures and timeout duration", { timeout: 5_000 }, async (context) => {
+  const { cwd } = await fixture(context);
+  const hooksDir = join(cwd, ".githooks");
+  await mkdir(hooksDir, { recursive: true });
+  await git(cwd, ["config", "core.hooksPath", ".githooks"]);
+
+  const file = join(cwd, "note.txt");
+  await writeFile(file, "hello\n");
+  const initial = await readIndex(cwd);
+  assert.equal((await readRevisionState(cwd)).revision, initial.revision);
+  await assert.rejects(commitIndex(cwd, initial.revision, "empty"), /暂存改动/);
+
+  await git(cwd, ["add", "note.txt"]);
+  const staged = await readIndex(cwd);
+  assert.equal((await readRevisionState(cwd)).revision, staged.revision);
+
+  const hook = join(hooksDir, "pre-commit");
+  await writeFile(hook, "#!/bin/sh\necho 'Secret scan: 1 finding(s)'\nexit 1\n");
+  await chmod(hook, 0o755);
+  await assert.rejects(commitIndex(cwd, staged.revision, "feat: add note"), /Secret scan: 1 finding\(s\)/);
+
+  await writeFile(hook, "#!/bin/sh\necho 'running slow hook'\nsleep 2\n");
+  await chmod(hook, 0o755);
+  await assert.rejects(
+    commitIndex(cwd, staged.revision, "feat: add note", { timeout: 300 }),
+    /Git 操作超时（已超过 1 秒）。[\s\S]*running slow hook/,
+  );
+
+  await writeFile(hook, "#!/bin/sh\nsleep 0.1\n");
+  await chmod(hook, 0o755);
+  await commitIndex(cwd, staged.revision, "feat: add note", { timeout: 3_000 });
+  assert.equal(await git(cwd, ["show", "-s", "--format=%s", "HEAD"]), "feat: add note\n");
+});
+
+test("commit hooks preserve locale, mark retryable hook failures, and allow --no-verify", { timeout: 5_000 }, async (context) => {
+  const { cwd } = await fixture(context);
+  assert.equal(await hasExecutableCommitHooks(cwd), false);
+
+  const hooksDir = join(cwd, ".githooks");
+  await mkdir(hooksDir, { recursive: true });
+  await git(cwd, ["config", "core.hooksPath", ".githooks"]);
+  const hook = join(hooksDir, "pre-commit");
+  await writeFile(hook, "#!/bin/sh\nexit 0\n");
+  // Not executable yet
+  assert.equal(await hasExecutableCommitHooks(cwd), false);
+  await chmod(hook, 0o755);
+  assert.equal(await hasExecutableCommitHooks(cwd), true);
+
+  // Verify default gitEnvironment sets LC_ALL=C while preserveLocale keeps process locale
+  assert.equal(gitEnvironment().LC_ALL, "C");
+  assert.equal(gitEnvironment({ preserveLocale: true }).LC_ALL, process.env.LC_ALL);
+
+  // Verify pre-commit hook does not get forced LC_ALL=C and outputs clean error tagged canRetryNoVerify
+  await writeFile(join(cwd, "a.txt"), "hello\n");
+  await git(cwd, ["add", "a.txt"]);
+  const staged = await readIndex(cwd);
+  await writeFile(
+    hook,
+    "#!/bin/sh\nprintf '\\033[31m$ pytest -q\\033[0m\\n' >&2\necho \"LC_ALL=${LC_ALL:-unset}\"\necho 'FAILED test_sample.py::test_demo'\nexit 1\n",
+  );
+  await chmod(hook, 0o755);
+
+  let caught: GitError | undefined;
+  try {
+    await commitIndex(cwd, staged.revision, "feat: test hook");
+  } catch (error) {
+    caught = error as GitError;
+  }
+  assert.ok(caught);
+  assert.equal(caught.canRetryNoVerify, true);
+  assert.match(caught.message, /\$ pytest -q/);
+  assert.doesNotMatch(caught.message, /\u001B\[/);
+  assert.match(caught.message, /FAILED test_sample\.py::test_demo/);
+  if (process.env.LC_ALL !== "C") {
+    assert.doesNotMatch(caught.message, /LC_ALL=C\b/);
+  }
+
+  // Bypassing hook with noVerify succeeds
+  const result = await runGitAction(
+    cwd,
+    { kind: "commit", revision: staged.revision, message: "feat: bypass hook", noVerify: true },
+    noModel,
+  );
+  assert.equal(result.notice, "已跳过 Hook 并提交暂存的改动。");
+  assert.equal(await git(cwd, ["show", "-s", "--format=%s", "HEAD"]), "feat: bypass hook\n");
+});
+
+test("formatGitFailure combines stdout/stderr and summarizeActionError surfaces trailing failure", () => {
+  const err = Object.assign(new Error("Command failed"), { killed: false });
+  const combined = formatGitFailure(err, "FAILED tests/test_web.py::test_copy\n1 failed", "\u001B[33m$ pytest -q\u001B[0m", 20_000);
+  assert.equal(combined, "$ pytest -q\n\nFAILED tests/test_web.py::test_copy\n1 failed");
+
+  const huge = `${"A".repeat(4_000)}\n${"B".repeat(16_000)}\nFINAL_ERROR_LINE`;
+  const truncated = formatGitFailure(err, "", huge, 20_000);
+  assert.match(truncated, /已省略中间/);
+  assert.ok(truncated.startsWith("A".repeat(100)));
+  assert.ok(truncated.endsWith("FINAL_ERROR_LINE"));
+
+  const shortSummary = summarizeActionError("暂存区或当前分支已变化，请刷新后重新确认。");
+  assert.equal(shortSummary.isLong, false);
+  assert.equal(shortSummary.preview, "暂存区或当前分支已变化，请刷新后重新确认。");
+
+  const longHookLog = [
+    `$ /Users/dev/project/.venv/bin/python -m pytest ${"tests/test_a.py ".repeat(40)}-q`,
+    ".....",
+    "FAILED tests/test_web.py::test_publish",
+    "E AssertionError: expected 200",
+    "1 failed, 12 passed in 3.20s",
+  ].join("\n");
+  const longSummary = summarizeActionError(longHookLog);
+  assert.equal(longSummary.isLong, true);
+  assert.match(longSummary.preview, /FAILED tests\/test_web\.py::test_publish/);
+  assert.doesNotMatch(longSummary.preview, /\/Users\/dev\/project/);
+
+  const timeoutSummary = summarizeActionError(`Git 操作超时（已超过 120 秒）。\n${longHookLog}`);
+  assert.equal(timeoutSummary.headline, "Git 操作超时（已超过 120 秒）。");
+  assert.equal(timeoutSummary.isLong, true);
+  assert.match(timeoutSummary.preview, /1 failed, 12 passed/);
+
+  assert.equal(actionErrorTitle("commit", { canRetryNoVerify: true }), "提交被 Git Hook 拦截");
+  assert.equal(actionErrorTitle("commit", { timedOut: true }), "提交超时");
+  assert.equal(actionErrorTitle("finish", { canRetryNoVerify: true }), "合并提交被 Git Hook 拦截");
 });

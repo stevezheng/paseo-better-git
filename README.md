@@ -1,6 +1,6 @@
 # Better Git
 
-Better Git 在 Paseo 工作区展示当前改动、分支和提交图，支持查看逐文件 Diff、对比提交及查询文件历史。
+Better Git 参考 VS Code 的 Git Graph 扩展设计，在 Paseo 工作区展示当前改动、分支和提交图，支持查看逐文件 Diff、对比提交及查询文件历史。
 
 需要 Paseo 0.18.1 或更高版本。安装到工作区所属的主机，确保该主机已在「设置 → 插件」启用插件。
 
